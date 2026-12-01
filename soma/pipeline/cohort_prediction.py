@@ -75,6 +75,9 @@ NOT_IN_SOURCE = "not in the source"
 RELAUNCH_KEYS = ("devices", "num_workers", "batch_size")
 #: The unit of a bundle that predicts one row per patient.
 PATIENT_UNIT = "patient"
+#: The learner methods a prediction runs through: ``soma.predict`` calls ``transfer_batch``
+#: then ``predict_step``, and ``MILLearner.predict_step`` calls ``forward_batch``.
+PREDICTION_HOOKS = ("predict_step", "forward_batch", "transfer_batch")
 
 
 def predict_cohort(
@@ -135,8 +138,10 @@ def predict_cohort(
     The learner is rebuilt from the bundle's record, so a learner that overrides
     ``predict_step`` predicts as it did in its run. A bundle with no record uses the
     default learner. A learner built by hand records no leaf to rebuild it from: if its
-    class overrides ``predict_step``, the bundle is refused. Predict it with
-    ``soma.predict(learner, loader)`` instead.
+    class overrides ``predict_step``, ``forward_batch`` or ``transfer_batch``, the bundle
+    is refused. So is a learner with parameters of its own, outside its model: the bundle
+    holds the model's weights alone. Predict them with ``soma.predict(learner, loader)``
+    instead.
 
     A relaunch into the same ``output_dir`` skips the bundles whose
     ``predictions.parquet`` exists, and returns their predictions as written.
@@ -144,8 +149,8 @@ def predict_cohort(
     Raises:
         ValueError: For a grid bundle, bundles of different units or feature
             dimensions, more than one device, a learner that cannot be rebuilt, a fold
-            that does not match ``splits``, or an ``output_dir`` written with another plan
-            or other bundles.
+            that does not match ``splits``, or an ``output_dir`` written with another plan,
+            other bundles, another feature source or other samples.
     """
     plan, infos = _resolve(
         output_dir=output_dir,
@@ -201,7 +206,7 @@ def _resolve(*, output_dir, bundles, records, splits, subset, fold, batch_size, 
 def _bundle_info(path: Path) -> dict[str, Any]:
     """What predicting with a bundle needs, read from its ``model.json`` and
     ``preprocessing.json`` without loading its weights."""
-    from soma.learn.bundle import MODEL, PREPROCESSING
+    from soma.learn.bundle import MODEL, PREPROCESSING, read_learner_record
 
     model = json.loads((path / MODEL).read_text(encoding="utf-8"))
     preprocessing_path = path / PREPROCESSING
@@ -215,14 +220,12 @@ def _bundle_info(path: Path) -> dict[str, Any]:
         )
     if shape != "set":
         raise ValueError(f"bundle {path} records the shape {shape!r}; soma.predict_cohort predicts set-shape bundles")
-    aggregator = ((model.get("params") or {}).get("aggregator") or {}).get("name")
     return {
         "path": str(path),
         # A bundle saved by hand may record no unit: it predicts the rows of the records.
         "unit": str(preprocessing.get("unit") or "slide"),
         "feature_dim": preprocessing.get("feature_dim"),
-        "aggregator": aggregator,
-        "learner": _learner_leaf(path, model.get("learner")),
+        "learner": _learner_leaf(path, read_learner_record(path)),
     }
 
 
@@ -266,10 +269,11 @@ def _learner_leaf(path: Path, record: Mapping[str, Any] | None) -> tuple[type, d
             f"registry leaf, and {recorded} cannot be imported here ({error}), so soma cannot "
             f"tell whether it predicts as the default learner does. {_by_hand(path, recorded)}"
         ) from None
-    if getattr(cls, "predict_step", None) is not MILLearner.predict_step:
+    overridden = [hook for hook in PREDICTION_HOOKS if getattr(cls, hook, None) is not getattr(MILLearner, hook)]
+    if overridden:
         raise ValueError(
             f"bundle {path} was trained with a learner built by hand ({recorded}): it records no "
-            f"registry leaf to rebuild it from, and {recorded} overrides predict_step, so the "
+            f"registry leaf to rebuild it from, and {recorded} overrides {', '.join(overridden)}, so the "
             f"default learner would not predict as it does. {_by_hand(path, recorded)}"
         )
     return None
@@ -306,6 +310,7 @@ def _import_class(dotted: str) -> type:
 
 def _run(plan: dict[str, Any], infos: Sequence[Mapping[str, Any]], source: Any) -> dict[str, Predictions]:
     from soma.evaluation import Predictions
+    from soma.pipeline.layout import source_identity
 
     output_dir = Path(plan["predict"]["output_dir"])
     targets, folds = _work(plan, unit=infos[0]["unit"])
@@ -314,14 +319,19 @@ def _run(plan: dict[str, Any], infos: Sequence[Mapping[str, Any]], source: Any) 
     if folds is not None:
         identities = [{**identity, **fold} for identity, fold in zip(identities, folds)]
     _guard_bundles(output_dir, identities)
+    feature_source = source_identity(source)
+    _guard_source(output_dir, feature_source)
     names = bundle_names([Path(path) for path in plan["predict"]["bundles"]])
     pending = [index for index, name in enumerate(names) if not (output_dir / name / PREDICTIONS_FILENAME).is_file()]
+    for index, name in enumerate(names):
+        if index not in pending:
+            _guard_done(output_dir, name, targets[index])
     reasons = _unserved(source, [sid for index in pending for sid in targets[index]])
     if any(sid not in reasons for index in pending for sid in targets[index]):
         _check_feature_dim(source, [infos[index] for index in pending])
     output_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_text(output_dir / PLAN_FILENAME, yaml.safe_dump(plan, sort_keys=False))
-    _write_provenance(output_dir, identities, source)
+    _write_provenance(output_dir, identities, feature_source)
     devices = plan["predict"]["devices"]
     device = "auto" if devices is None else devices[0]
     results: dict[str, Predictions] = {}
@@ -458,13 +468,51 @@ def _comparable(plan: Mapping[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def _write_provenance(output_dir: Path, identities: Sequence[Mapping[str, Any]], source: Any) -> None:
+def _guard_source(output_dir: Path, feature_source: Mapping[str, Any]) -> None:
+    """Refuse a launch whose source is not the one ``output_dir``'s predictions were made
+    from, by its identity (:func:`~soma.pipeline.layout.source_identity`): a source that
+    reads a soma feature cache is told apart by the cache's record, any other by its type."""
+    try:
+        saved = json.loads((output_dir / PROVENANCE_FILENAME).read_text(encoding="utf-8"))["feature_source"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if saved != feature_source:
+        raise ValueError(
+            f"Refusing to predict into {output_dir}: its predictions were made from another "
+            f"feature source ({saved} then, {dict(feature_source)} now). Use another "
+            "predict.output_dir."
+        )
+
+
+def _guard_done(output_dir: Path, name: str, ids: Sequence[str]) -> None:
+    """Refuse a launch whose cohort gives a bundle already done other ids than its files
+    list: the plan names the records and splits by their paths, not their contents. The
+    predicted ids, in order, must be ``ids`` without the not-predicted ones, and each
+    not-predicted id must be one of ``ids``."""
+    import pandas as pd
+
+    def listed(path: Path) -> list[str]:
+        return [str(sid) for sid in pd.read_parquet(path, columns=["sample_id"])["sample_id"]] if path.is_file() else []
+
+    predicted = listed(output_dir / name / PREDICTIONS_FILENAME)
+    skipped = set(listed(output_dir / name / NOT_PREDICTED_FILENAME))
+    if skipped - set(ids) or predicted != [sid for sid in ids if sid not in skipped]:
+        raise ValueError(
+            f"Refusing to predict into {output_dir}: the predictions of bundle {name} there do "
+            f"not list the samples the cohort gives it now, in its order ({len(predicted)} "
+            f"predicted and {len(skipped)} not predicted then, {len(ids)} now): the records or "
+            "the splits changed since they were written. Use another predict.output_dir."
+        )
+
+
+def _write_provenance(
+    output_dir: Path, identities: Sequence[Mapping[str, Any]], feature_source: Mapping[str, Any]
+) -> None:
     import hs2p
     import slide2vec
     import torch
 
     import soma
-    from soma.pipeline.layout import source_identity
 
     provenance = {
         "soma_version": str(soma.__version__),
@@ -472,7 +520,7 @@ def _write_provenance(output_dir: Path, identities: Sequence[Mapping[str, Any]],
         "slide2vec_version": str(getattr(slide2vec, "__version__", None)),
         "torch_version": str(torch.__version__),
         "bundles": list(identities),
-        "feature_source": source_identity(source),
+        "feature_source": dict(feature_source),
     }
     atomic_write_text(output_dir / PROVENANCE_FILENAME, json.dumps(provenance, indent=2) + "\n")
 
@@ -517,10 +565,20 @@ def _predict(info: Mapping[str, Any], source: Any, ids: Sequence[str], *, batch_
     model = load(info["path"]).model
     leaf = info["learner"]
     learner = learner_for(model) if leaf is None else leaf[0](model, **leaf[1])
+    in_model = {id(parameter) for parameter in learner.model.parameters()}
+    own = [name for name, parameter in learner.named_parameters() if id(parameter) not in in_model]
+    if own:
+        recorded = f"{type(learner).__module__}.{type(learner).__qualname__}"
+        raise ValueError(
+            f"bundle {info['path']} was trained with the learner {recorded}, which has parameters "
+            f"of its own outside its model ({', '.join(own)}): the bundle holds the model's "
+            "weights alone, so the learner rebuilt from it would not predict as it did. "
+            f"{_by_hand(Path(info['path']), recorded)}"
+        )
     loader: Any = ()
     if ids:
-        aggregator = info["aggregator"]
-        if source.rank == 3 and (aggregator is None or aggregator_registry.key_of(aggregator) != "hipt"):
+        hipt = aggregator_registry.resolve("hipt")
+        if source.rank == 3 and not isinstance(getattr(model, "aggregator", None), hipt):
             # As in a run: only HIPT reads a hierarchical source grouped; any other
             # aggregator reads each sample's tiles as one flat bag.
             source = FlatSetSource(source)

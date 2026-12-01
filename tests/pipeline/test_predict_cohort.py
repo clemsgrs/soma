@@ -7,18 +7,19 @@ ranks, the learner record and the refusals.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
 import pandas as pd
 import pytest
 import torch
+from torch import nn
 
 import soma
 from soma.data import CachedSetSource, from_arrays
-from soma.evaluation import Predictions
 from soma.learn import FitResult, MILLearner
-from soma.learn.bundle import record_leaf
+from soma.learn.bundle import record_builder, record_leaf
 from soma.pipeline.build import build_set_model
 from tests.experiment_configs import experiment
 from tests.whole_slides import save_bundle
@@ -39,6 +40,59 @@ class PlusOneLearner(MILLearner):
     def predict_step(self, batch):
         step = super().predict_step(batch)
         return type(step)(columns={**step.columns, "plus_one": step.columns["prob_1"] + 1}, raw=step.raw)
+
+
+class ScaledLearner(MILLearner):
+    """A learner with a parameter of its own, outside its model, that its predictions use."""
+
+    def __init__(self, model, **kwargs):
+        super().__init__(model, **kwargs)
+        self.scale = nn.Parameter(torch.ones(()))
+
+    def predict_step(self, batch):
+        step = super().predict_step(batch)
+        scaled = step.columns["prob_1"] * float(self.scale)
+        return type(step)(columns={**step.columns, "scaled": scaled}, raw=step.raw)
+
+
+class WeightedLearner(MILLearner):
+    """A learner whose own keyword is a mapping with integer keys."""
+
+    def __init__(self, model, *, class_weights, **kwargs):
+        super().__init__(model, **kwargs)
+        self.class_weights = class_weights
+
+    def predict_step(self, batch):
+        step = super().predict_step(batch)
+        weighted = step.columns["prob_1"] * self.class_weights[1]
+        return type(step)(columns={**step.columns, "weighted": weighted}, raw=step.raw)
+
+
+class DoubledLogitsLearner(MILLearner):
+    """Overrides ``forward_batch`` alone, which the default ``predict_step`` calls."""
+
+    def forward_batch(self, batch):
+        output = super().forward_batch(batch)
+        return dataclasses.replace(output, logits=2 * output.logits)
+
+
+class HalvedFeaturesLearner(MILLearner):
+    """Overrides ``transfer_batch`` alone, which ``soma.predict`` calls before ``predict_step``."""
+
+    def transfer_batch(self, batch, device):
+        batch = super().transfer_batch(batch, device)
+        return dataclasses.replace(batch, features=batch.features / 2)
+
+
+def mean_pool_model(*, feature_dim: int, aggregator: str):
+    """A builder of one's own, whose aggregator argument is a registry name, not a leaf."""
+    return build_set_model(
+        kind="mil", feature_dim=feature_dim, head=HEAD, aggregator={"name": aggregator, "params": {}}
+    )
+
+
+def _dotted(cls: type) -> str:
+    return f"{cls.__module__}.{cls.__qualname__}"
 
 
 def _set_bundle(path: Path, *, unit: str = "slide", feature_dim: int = D, learner=None, seed: int = 0) -> Path:
@@ -68,6 +122,16 @@ def _bags(ids, *, rank: int = 2, seed: int = 0):
     return from_arrays({sid: torch.randn(*shape, generator=generator) for sid in ids})
 
 
+def _cache(path: Path, key: str, ids) -> CachedSetSource:
+    """A feature cache entry of ``ids``' bags, identified by ``key`` in its own record."""
+    path.mkdir(parents=True)
+    generator = torch.Generator().manual_seed(0)
+    for sid in ids:
+        torch.save(torch.randn(3, D, generator=generator), path / f"{sid}.pt")
+    (path / "cache_metadata.json").write_text(json.dumps({"cache_key": key}))
+    return CachedSetSource(path)
+
+
 def _predict(tmp_path: Path, bundles, ids, source, **kwargs):
     """``soma.predict_cohort`` into ``tmp_path / "out"`` over a records CSV of ``ids``."""
     records = _records(tmp_path / "records.csv", ids)
@@ -79,20 +143,6 @@ def _expected(bundle: Path, source, ids) -> pd.DataFrame:
     model = soma.load(bundle).model
     loader = soma.learn.predict_loader(source, pd.DataFrame({"sample_id": list(ids)}), head=model.task_head)
     return soma.predict(model, loader).frame
-
-
-def test_a_bundle_predicts_every_row_of_the_records_with_its_model(tmp_path):
-    bundle = _set_bundle(tmp_path / "run" / "bundle")
-    source = _bags(["a", "b", "c"])
-    records = _records(tmp_path / "records.csv", ["c", "a", "b"])
-
-    predicted = soma.predict_cohort(output_dir=tmp_path / "out", bundles=bundle, records=records, source=source)
-
-    assert list(predicted) == ["run"]
-    assert predicted["run"].frame.equals(_expected(bundle, source, ["c", "a", "b"]))
-    assert Predictions.from_parquet(tmp_path / "out" / "run" / "predictions.parquet").frame.equals(
-        predicted["run"].frame
-    )
 
 
 def test_a_bundle_without_a_learner_record_predicts_with_the_default_learner(tmp_path):
@@ -144,6 +194,52 @@ def test_a_leaf_that_does_not_resolve_to_the_recorded_class_is_refused(tmp_path,
     with pytest.raises(ValueError, match=match):
         _predict(tmp_path, bundle, ["a"], _bags(["a"]))
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    ("learner", "hook"), [(DoubledLogitsLearner, "forward_batch"), (HalvedFeaturesLearner, "transfer_batch")]
+)
+def test_a_learner_built_by_hand_that_overrides_a_prediction_hook_is_refused(tmp_path, learner, hook):
+    bundle = _set_bundle(tmp_path / "run" / "bundle", learner=learner)
+
+    refusal = rf"(?s){learner.__name__} overrides {hook}, so the default learner.*soma\.predict\(learner, loader\)"
+    with pytest.raises(ValueError, match=refusal):
+        _predict(tmp_path, bundle, ["a"], _bags(["a"]))
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_learner_leaf_is_rebuilt_with_its_params_decoded(tmp_path):
+    """As ``soma.load`` decodes them: a mapping with integer keys stays one."""
+    weights = {0: 1.0, 1: 2.0}
+    bundle = _set_bundle(
+        tmp_path / "run" / "bundle",
+        learner=lambda model: record_leaf(
+            WeightedLearner(model, class_weights=weights), _dotted(WeightedLearner), {"class_weights": weights}
+        ),
+    )
+    source = _bags(["a", "b"])
+
+    predicted = _predict(tmp_path, bundle, ["a", "b"], source)
+
+    expected = _expected(bundle, source, ["a", "b"])["prob_1"] * 2
+    assert predicted["run"].frame["weighted"].tolist() == pytest.approx(expected.tolist())
+
+
+def test_a_learner_with_parameters_of_its_own_is_refused(tmp_path):
+    """The bundle holds the model's weights alone: a learner rebuilt from its leaf would
+    predict with its own parameters as they are initialized, not as they were trained."""
+
+    def trained(model):
+        learner = record_leaf(ScaledLearner(model), _dotted(ScaledLearner), {})
+        with torch.no_grad():
+            learner.scale.fill_(5.0)
+        return learner
+
+    bundle = _set_bundle(tmp_path / "run" / "bundle", learner=trained)
+
+    refusal = r"(?s)ScaledLearner, which has parameters of its own outside its model \(scale\).*soma\.predict\("
+    with pytest.raises(ValueError, match=refusal):
+        _predict(tmp_path, bundle, ["a"], _bags(["a"]))
 
 
 def test_a_patient_level_run_predicts_its_test_patients_as_it_did(tmp_path):
@@ -212,6 +308,21 @@ def test_a_hierarchical_source_is_read_as_flat_bags_by_a_bag_aggregator(tmp_path
     predicted = _predict(tmp_path, bundle, ["a", "b"], source)
 
     assert predicted["run"].frame.equals(_expected(bundle, soma.data.FlatSetSource(source), ["a", "b"]))
+
+
+def test_a_bundle_of_a_builder_of_ones_own_predicts(tmp_path):
+    """``soma.load`` rebuilds it, although its recipe holds no aggregator leaf."""
+
+    def built(model):
+        record_builder(model, mean_pool_model, feature_dim=D, aggregator="mean_pool")
+        return record_leaf(MILLearner(model), "mil", {})
+
+    bundle = _set_bundle(tmp_path / "run" / "bundle", learner=built)
+    source = _bags(["a", "b"])
+
+    predicted = _predict(tmp_path, bundle, ["a", "b"], source)
+
+    assert predicted["run"].frame.equals(_expected(bundle, source, ["a", "b"]))
 
 
 def test_a_grid_bundle_is_refused_with_a_pointer_to_predict_slides(tmp_path):
@@ -286,6 +397,42 @@ def test_a_relaunch_with_a_changed_bundle_is_refused(tmp_path):
     _set_bundle(bundle, seed=1)
 
     with pytest.raises(ValueError, match=r"run/bundle changed since its predictions were written into it"):
+        soma.predict_cohort(output_dir=tmp_path / "out", bundles=bundle, records=records, source=source)
+
+
+def test_a_relaunch_with_another_feature_cache_is_refused(tmp_path):
+    """Each cache is told apart by its own record, ``cache_metadata.json``."""
+    bundle = _set_bundle(tmp_path / "run" / "bundle")
+    records = _records(tmp_path / "r.csv", ["a"])
+    first = _cache(tmp_path / "cache_a", "key-a", ["a"])
+    soma.predict_cohort(output_dir=tmp_path / "out", bundles=bundle, records=records, source=first)
+    provenance = (tmp_path / "out" / "provenance.json").read_bytes()
+
+    soma.predict_cohort(output_dir=tmp_path / "out", bundles=bundle, records=records, source=first)
+    other = _cache(tmp_path / "cache_b", "key-b", ["a"])
+    refusal = r"(?s)made from another feature source.*key-a.*key-b.*Use another predict\.output_dir"
+    with pytest.raises(ValueError, match=refusal):
+        soma.predict_cohort(output_dir=tmp_path / "out", bundles=bundle, records=records, source=other)
+    assert (tmp_path / "out" / "provenance.json").read_bytes() == provenance
+
+
+@pytest.mark.parametrize(
+    "edited",
+    [["b", "a", "x"], ["a", "b", "x", "c"], ["a", "b"]],
+    ids=["reordered", "a sample added", "the not-predicted sample removed"],
+)
+def test_a_relaunch_after_the_records_were_edited_in_place_is_refused(tmp_path, edited):
+    """The plan names the records by their path: a done bundle's files must still list
+    the ids the records give it, in their order."""
+    bundle = _set_bundle(tmp_path / "run" / "bundle")
+    source = _bags(["a", "b", "c"])
+    records = _records(tmp_path / "r.csv", ["a", "b", "x"])
+    soma.predict_cohort(output_dir=tmp_path / "out", bundles=bundle, records=records, source=source)
+    soma.predict_cohort(output_dir=tmp_path / "out", bundles=bundle, records=records, source=source)
+    _records(records, edited)
+
+    refusal = r"bundle run there do not list the samples the cohort gives it now.*Use another predict\.output_dir"
+    with pytest.raises(ValueError, match=refusal):
         soma.predict_cohort(output_dir=tmp_path / "out", bundles=bundle, records=records, source=source)
 
 

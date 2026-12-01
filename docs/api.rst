@@ -425,9 +425,11 @@ cross-validated run.
 - A relaunch skips the bundles that are done. So you can run an interrupted
   call again.
 - The learner is rebuilt as the run built it, so a custom ``predict_step``
-  runs. A learner built by hand that overrides ``predict_step`` is refused.
-  Use :func:`soma.learn.predict_loader` and ``soma.predict(learner, loader)``
-  for it.
+  runs. A learner built by hand that overrides ``predict_step``,
+  ``forward_batch`` or ``transfer_batch`` is refused, and so is a learner with
+  parameters of its own, outside its model. Use
+  :func:`soma.learn.predict_loader` and ``soma.predict(learner, loader)`` for
+  them.
 
 .. autofunction:: soma.predict_cohort
 

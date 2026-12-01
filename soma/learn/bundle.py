@@ -181,6 +181,12 @@ def load(path: str | Path) -> ModelBundle:
     )
 
 
+def read_learner_record(path: str | Path) -> dict[str, Any] | None:
+    """The learner record of the bundle at ``path``, as :func:`load` gives it (its leaf
+    params decoded), read without rebuilding the model."""
+    return _learner_record(_read_json(Path(path) / MODEL).get("learner"))
+
+
 def _learner_record(record: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """``model.json``'s learner record, its leaf params decoded; ``None`` when absent."""
     if record is None:
