@@ -48,7 +48,7 @@ from soma.models.heads.detection import DetectionHead
 from soma.models.heads.segmentation import SegmentationHead
 from soma.learn.feature_adaptor import FeatureAdaptor
 from soma.models.model import DenseModel, MILModel
-from tests.e2e.harness import CPU_EXECUTION, CPU_LOADER, run_soma, sha256
+from tests.e2e.harness import CPU_EXECUTION, CPU_LOADER, MIL_LEARNER_RECORD, run_soma, sha256
 from tests.e2e.synthetic import (
     SPACING_UM,
     make_dense_dataset,
@@ -230,6 +230,30 @@ def test_set_mil_classification_pipeline_equals_hand_composition(tmp_path, new_a
     artifact.check_equal("tileless/left_out", (metrics["test"]["num_samples"], metrics["test"]["num_predicted"]), (3, 2))
     _check_parity(artifact, run, hand, metrics)
     _check_observer_changes_nothing(artifact, run, CachedSetSource(feature_dir))
+    # Handed its features (no encoder), the run records no feature recipe, and its
+    # feature_source names the source's type alone: these bags are no soma cache entry.
+    # The pipeline built its learner from the ``mil`` leaf; the hand composition built its
+    # own, so its bundle records the class and no leaf, and no recipe.
+    bundle = run.run_dir / "bundle"
+    recipe = json.loads((bundle / "preprocessing.json").read_text())["features"]
+    artifact.check_equal("bundle/feature_recipe", recipe, None)
+    artifact.check_equal(
+        "bundle/feature_source",
+        json.loads((bundle / "provenance.json").read_text())["feature_source"],
+        {"type": "soma.data.cached.CachedSetSource"},
+    )
+    artifact.check_equal(
+        "bundle/learner",
+        json.loads((bundle / "model.json").read_text())["learner"],
+        MIL_LEARNER_RECORD,
+    )
+    artifact.check_equal(
+        "hand/bundle/learner",
+        json.loads((hand / "bundle" / "model.json").read_text())["learner"],
+        {"class": "soma.learn.mil.MILLearner", "leaf": None},
+    )
+    hand_preprocessing = json.loads((hand / "bundle" / "preprocessing.json").read_text())
+    artifact.check_equal("hand/bundle/no_feature_recipe", "features" in hand_preprocessing, False)
     artifact.assert_passed()
 
 

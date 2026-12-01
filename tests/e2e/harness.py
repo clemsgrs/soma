@@ -202,6 +202,61 @@ class Artifact:
         assert not failed, f"{self.scenario}: failed checks {failed} (artifact: {path})"
 
 
+#: What a set-shape bundle's ``model.json`` records of a learner built from the ``mil``
+#: leaf with its default params.
+MIL_LEARNER_RECORD = {
+    "class": "soma.learn.mil.MILLearner",
+    "leaf": {"name": "mil", "params": {"checkpoint_cox_window": False, "loss": None}},
+}
+#: What a bundle's ``feature_source`` copies from the ``cache_metadata.json`` of the soma
+#: feature cache entry its run read the features from.
+FEATURE_SOURCE_KEYS = ("artifact_kind", "cache_key", "dtype", "encoder_name", "feature_identity", "feature_type")
+
+
+def check_feature_source(artifact: Artifact, name: str, bundle: Path, cache_entry: Path) -> None:
+    """``bundle``'s ``provenance.json`` identifies its features by the cache entry its run
+    read, ``cache_entry``: the source's type, then the entry's cache key, artifact kind,
+    encoder name, feature type, dtype and feature identity (with the identity block
+    slide2vec wrote, not a pending record)."""
+    recorded = json.loads((bundle / "provenance.json").read_text())["feature_source"]
+    metadata = json.loads((cache_entry / "cache_metadata.json").read_text())
+    artifact.check_equal(f"{name}/keys", sorted(recorded), sorted(["type", *FEATURE_SOURCE_KEYS]))
+    artifact.check_equal(
+        f"{name}/is_the_cache_entry",
+        all(recorded.get(key) == metadata.get(key) for key in FEATURE_SOURCE_KEYS),
+        True,
+    )
+    identity = (recorded.get("feature_identity") or {}).get("identity")
+    artifact.check_equal(f"{name}/identity_recorded", identity is not None, True)
+
+
+def check_feature_recipe(artifact: Artifact, name: str, run: Run, *, supplied_coordinates: bool) -> dict[str, Any]:
+    """The run's bundle records how its features were made, in ``preprocessing.json``'s
+    ``features``: the plan's ``encoder``, its ``extraction`` resolved as the run extracted
+    with it, its ``spacing_policy`` and ``supplied_coordinates``, whether the manifest
+    named each slide's tile coordinates (then no tiling ran). Read back from JSON, the
+    first three hydrate into a ``FeaturesConfig`` with the plan's values. This holds for a
+    cohort without a ``mask_path`` on every slide only: one with is tiled with its masks,
+    and the recipe records segmentation ``precomputed_mask``. Returns the recorded
+    recipe."""
+    from soma import Plan
+    from soma.config import FeaturesConfig, hydrate
+    from soma.pipeline.extraction import resolve_pipeline_preprocessing
+
+    recipe = dict(json.loads((run.run_dir / "bundle" / "preprocessing.json").read_text()).get("features") or {})
+    artifact.check_equal(
+        f"{name}/keys", sorted(recipe), ["encoder", "extraction", "spacing_policy", "supplied_coordinates"]
+    )
+    artifact.check_equal(f"{name}/supplied_coordinates", recipe.get("supplied_coordinates"), supplied_coordinates)
+    plan = Plan.from_yaml(run.run_dir / "plan.yaml")
+    # Not a FeaturesConfig field: it says where the tiles came from, not how to extract.
+    features = hydrate(FeaturesConfig, {k: v for k, v in recipe.items() if k != "supplied_coordinates"})
+    artifact.check_equal(f"{name}/encoder", features.encoder == plan.features.encoder, True)
+    artifact.check_equal(f"{name}/extraction", features.extraction == resolve_pipeline_preprocessing(plan), True)
+    artifact.check_equal(f"{name}/spacing_policy", features.spacing_policy, plan.features.spacing_policy)
+    return recipe
+
+
 def _round(value: Any) -> Any:
     if isinstance(value, float):
         return round(value, 6)

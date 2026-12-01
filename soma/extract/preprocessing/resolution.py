@@ -1,11 +1,16 @@
-"""Reconcile the tiling an extraction samples at with the dense read geometry."""
+"""Resolve what an extraction tiles with: the tiling reconciled with the dense read
+geometry, and the segmentation of a cohort whose every slide has a precomputed mask."""
 
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from hs2p import TilingConfig
 from slide2vec import DenseOptions, PreprocessingConfig
+
+if TYPE_CHECKING:
+    from soma.data import ImageManifest
 
 
 def reconcile_dense_tiling(preprocessing: PreprocessingConfig, dense: DenseOptions | None) -> PreprocessingConfig:
@@ -48,4 +53,19 @@ def reconcile_dense_tiling(preprocessing: PreprocessingConfig, dense: DenseOptio
     return preprocessing
 
 
-__all__ = ["reconcile_dense_tiling"]
+def prefer_precomputed_masks(preprocessing: PreprocessingConfig, images: ImageManifest) -> PreprocessingConfig:
+    """``preprocessing`` with segmentation ``precomputed_mask`` when every slide of
+    ``images`` has a ``mask_path``, else as held.
+
+    The pooled extraction over whole slides tiles such a cohort with its masks, whatever
+    method ``preprocessing`` names; the cache key and a set-shape bundle's feature recipe
+    record the method this returns.
+    """
+    if preprocessing.segmentation.method == "precomputed_mask":
+        return preprocessing
+    if not all(record.mask_path is not None for record in images):
+        return preprocessing
+    return replace(preprocessing, segmentation=replace(preprocessing.segmentation, method="precomputed_mask"))
+
+
+__all__ = ["prefer_precomputed_masks", "reconcile_dense_tiling"]

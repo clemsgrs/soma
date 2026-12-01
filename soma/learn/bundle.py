@@ -6,17 +6,22 @@ A bundle is a directory::
       weights.safetensors   the model's full state_dict: parameters and buffers, so a
                             fitted feature adaptor (center, scale, projection) rides here
       model.json            how to rebuild the bare module before the weights load: its
-                            shape, the builder's dotted path and the builder's arguments
+                            shape, the builder's dotted path and the builder's arguments;
+                            and the fit's learner: its class and, when the pipeline built
+                            it, its registry leaf
       preprocessing.json    what predict / evaluate need beyond the module (class scheme,
                             target schema, geometry, spacing, thresholds and, for a grid
-                            bundle, its encoder recipe); no tensors
+                            bundle, its encoder recipe, for a set bundle of a run that
+                            extracted its features, its feature recipe); no tensors
       provenance.json       soma / slide2vec / hs2p versions, the selected epoch and its
                             monitor, and whatever the caller adds (fold, run id, source,
                             the component record)
 
 A model is rebuildable when a builder recorded itself on it (:func:`record_builder`):
 the pipeline's builders do. A hand-built model still saves, but ``load`` refuses it
-because nothing says how to construct the module again.
+because nothing says how to construct the module again. Likewise, a learner records the
+registry leaf it was built from (:func:`record_leaf`) when the pipeline builds it; a
+learner built by hand records only its class.
 """
 
 from __future__ import annotations
@@ -39,6 +44,8 @@ import numpy as np
 import torch
 from torch import nn
 
+from soma._internal.main_module import launch_name
+
 __all__ = ["ModelBundle", "load", "record_builder", "save"]
 
 logger = logging.getLogger(__name__)
@@ -52,13 +59,21 @@ PROVENANCE = "provenance.json"
 
 @dataclass(frozen=True)
 class ModelBundle:
-    """A loaded bundle: the rebuilt module (eval mode, CPU), its two metadata dicts and
-    the directory :func:`load` read it from."""
+    """A loaded bundle: the rebuilt module (eval mode, CPU), its two metadata dicts, the
+    directory :func:`load` read it from and the record of the fit's learner.
+
+    ``learner`` is ``{"class": ..., "leaf": ...}``: the learner's class as a dotted path,
+    and the registry leaf ``{"name": ..., "params": ...}`` the pipeline built it from
+    (its own params, without the model, optimizer and schedulers), or ``None`` for a
+    learner built by hand. ``learner`` is ``None`` for a bundle written before soma
+    recorded it.
+    """
 
     model: nn.Module
     preprocessing: dict[str, Any]
     provenance: dict[str, Any]
     path: Path | None = None
+    learner: dict[str, Any] | None = None
 
 
 def record_builder(model: nn.Module, builder: Callable[..., nn.Module], **params: Any) -> nn.Module:
@@ -71,6 +86,18 @@ def record_builder(model: nn.Module, builder: Callable[..., nn.Module], **params
     return model
 
 
+def record_leaf(learner: nn.Module, name: str, params: Mapping[str, Any]) -> nn.Module:
+    """Record on ``learner`` the registry leaf it was built from; returns ``learner``.
+
+    ``name`` is a ``learners`` registry key or a dotted import path, ``params`` the
+    learner's own keywords (not the model, the optimizer or the schedulers). :func:`save`
+    writes the leaf to ``model.json``. The params are encoded here, so a value that does
+    not round-trip through :func:`save`'s JSON encoding fails before any training.
+    """
+    learner.registry_leaf = {"name": str(name), "params": _encode(dict(params))}
+    return learner
+
+
 def save(fit, path: str | Path, *, preprocessing: Mapping[str, Any] | None = None,
          provenance: Mapping[str, Any] | None = None) -> Path:
     """Write ``fit``'s selected model as a bundle at ``path``, atomically; returns ``path``.
@@ -80,20 +107,26 @@ def save(fit, path: str | Path, *, preprocessing: Mapping[str, Any] | None = Non
     the new one renamed in, with a brief gap only the fold's own writer can observe.
     Readers never see a partial bundle. ``preprocessing`` and
     ``provenance`` are optional JSON-ready dicts; the soma / slide2vec / hs2p versions
-    and the fit's selected epoch and monitor are always recorded.
+    and the fit's selected epoch and monitor are always recorded, and so is the fit's
+    learner: its class, and its registry leaf when one was recorded on it
+    (:func:`record_leaf`, as the pipeline does).
     """
     from safetensors.torch import save_file
 
     from soma.models.model import DenseModel
 
-    model = fit.learner.model
+    learner = fit.learner
+    model = learner.model
     recipe = getattr(model, "build_recipe", None)
     model_json = {
         "format": BUNDLE_FORMAT,
         "shape": "grid" if isinstance(model, DenseModel) else "set",
-        "class": f"{type(model).__module__}.{type(model).__qualname__}",
+        "class": _dotted(type(model)),
         "builder": None if recipe is None else recipe["builder"],
         "params": None if recipe is None else _encode(recipe["params"]),
+        # A spawned fold worker runs the launch script as __mp_main__: name its classes as
+        # the launch process (and the component record) does.
+        "learner": {"class": launch_name(_dotted(type(learner))), "leaf": getattr(learner, "registry_leaf", None)},
     }
     monitor_name, monitor_value = fit.selection_monitor
     provenance_json = {
@@ -120,7 +153,8 @@ def load(path: str | Path) -> ModelBundle:
     The module is rebuilt eagerly from ``model.json``, including a live frozen encoder
     stage, so missing (gated) encoder weights fail here rather than at predict time.
     A bundle written by another soma **major** version is refused; another minor or
-    patch version loads with a warning.
+    patch version loads with a warning. A bundle written before soma recorded the
+    learner loads with ``learner=None``.
     """
     from safetensors.torch import load_file
 
@@ -139,8 +173,22 @@ def load(path: str | Path) -> ModelBundle:
     model.load_state_dict(load_file(str(path / WEIGHTS), device="cpu"))
     model.eval()
     return ModelBundle(
-        model=model, preprocessing=_read_json(path / PREPROCESSING), provenance=provenance, path=path
+        model=model,
+        preprocessing=_read_json(path / PREPROCESSING),
+        provenance=provenance,
+        path=path,
+        learner=_learner_record(recipe.get("learner")),
     )
+
+
+def _learner_record(record: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """``model.json``'s learner record, its leaf params decoded; ``None`` when absent."""
+    if record is None:
+        return None
+    leaf = record.get("leaf")
+    if leaf is not None:
+        leaf = {"name": leaf["name"], "params": _decode(leaf["params"])}
+    return {"class": record["class"], "leaf": leaf}
 
 
 # ---------------------------------------------------------------------------
@@ -214,6 +262,10 @@ def _check_version(saved: str, path: Path) -> None:
         UserWarning,
         stacklevel=3,
     )
+
+
+def _dotted(cls: type) -> str:
+    return f"{cls.__module__}.{cls.__qualname__}"
 
 
 def _import(dotted: str) -> Callable[..., nn.Module]:
