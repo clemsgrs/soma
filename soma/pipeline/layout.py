@@ -1344,18 +1344,40 @@ def source_identity(source: object) -> dict[str, Any]:
     A source reading a soma feature cache is identified by the cache's own record
     (``cache_metadata.json``: cache key, artifact kind, encoder, feature type, dtype and
     the slide2vec feature identity); any other source by its type.
+
+    The record is found beside the source's ``feature_dir`` (a cache entry or its
+    embeddings directory), or else in the one cache entry its feature manifest's
+    ``cache_dir`` column names (a run's ``features`` directory, which points into the
+    cache). A manifest naming several entries, or none, identifies no cache.
     """
     cls = type(source)
     identity: dict[str, Any] = {"type": f"{cls.__module__}.{cls.__qualname__}"}
     feature_dir = getattr(source, "feature_dir", None)
     if feature_dir is None:
         return identity
-    feature_dir = Path(feature_dir)
-    for directory in (feature_dir, *list(feature_dir.parents)[:2]):
-        record_path = directory / "cache_metadata.json"
-        if record_path.is_file():
-            record = json.loads(record_path.read_text(encoding="utf-8"))
-            keys = ("cache_key", "artifact_kind", "encoder_name", "feature_type", "dtype", "feature_identity")
-            identity.update({key: record[key] for key in keys if key in record})
-            break
+    entry = _feature_cache_entry(Path(feature_dir), getattr(source, "feature_manifest_path", None))
+    if entry is not None:
+        record = json.loads((entry / "cache_metadata.json").read_text(encoding="utf-8"))
+        identity.update({key: record[key] for key in FEATURE_SOURCE_KEYS if key in record})
     return identity
+
+
+#: What :func:`source_identity` copies from a feature cache entry's ``cache_metadata.json``.
+FEATURE_SOURCE_KEYS = ("cache_key", "artifact_kind", "encoder_name", "feature_type", "dtype", "feature_identity")
+
+
+def _feature_cache_entry(feature_dir: Path, manifest: str | Path | None) -> Path | None:
+    """The feature cache entry (the directory holding ``cache_metadata.json``) a source
+    reads: ``feature_dir`` or one of its two parents, else the single entry the manifest's
+    ``cache_dir`` column names; ``None`` when there is none."""
+    for directory in (feature_dir, *list(feature_dir.parents)[:2]):
+        if (directory / "cache_metadata.json").is_file():
+            return directory
+    if manifest is None or not Path(manifest).is_file():
+        return None
+    with Path(manifest).open(newline="", encoding="utf-8") as handle:
+        entries = {row.get("cache_dir") or "" for row in csv.DictReader(handle)} - {""}
+    if len(entries) != 1:
+        return None
+    entry = Path(entries.pop())
+    return entry if (entry / "cache_metadata.json").is_file() else None

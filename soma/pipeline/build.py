@@ -46,6 +46,7 @@ from soma.config import (
     LoadersConfig,
     TrainerConfig,
     is_annotation_sampling,
+    plain,
 )
 from soma.data import (
     AnnotationManifest,
@@ -77,6 +78,7 @@ from soma.learn import (
     record_builder,
     resolve_leaf,
 )
+from soma.learn.bundle import record_leaf
 from soma.learn.grid import grid_loaders
 from soma.plan import LEARNER_OWN_EXCLUDED, Plan, load_cohort
 from soma.pipeline.extraction import resolve_pipeline_dense, resolve_pipeline_preprocessing
@@ -234,6 +236,9 @@ class RunInputs:
     components: list[dict[str, Any]] = field(default_factory=list)
     #: The ROIs of an annotation-sampled run, keyed like the source (``source.rois``).
     rois: RoiSet | None = None
+    #: How the run extracted its features (:func:`feature_recipe`), which a set-shape
+    #: bundle records; ``None`` for a run handed its features.
+    feature_recipe: dict[str, Any] | None = None
     _roi_population: Any = field(default=None, repr=False)
     _roi_caches: tuple[dict, dict] = field(default_factory=lambda: ({}, {}), repr=False)
 
@@ -444,16 +449,20 @@ def build_grid_model(
 
 
 def build_learner(model: nn.Module, plan: Plan) -> Learner:
-    """Wrap ``model`` in the plan's learner, with its optimizer and scheduler leaves."""
+    """Wrap ``model`` in the plan's learner, with its optimizer and scheduler leaves.
+
+    The learner records the leaf it was built from (:func:`soma.learn.bundle.record_leaf`):
+    its name and the own params it was called with, which its bundle keeps."""
     learner = plan.learner
     own = {key: value for key, value in learner.params.items() if key not in LEARNER_OWN_EXCLUDED}
     cls, params, _ = resolve_leaf({"name": learner.name, "params": own}, learner_registry)
-    return cls(
+    built = cls(
         model,
         optimizer=learner.params["optimizer"],
         schedulers=tuple(learner.params.get("scheduler") or ()),
         **params,
     )
+    return record_leaf(built, learner.name, params)
 
 
 def _fit_callbacks(trainer: TrainerConfig, *, fold: int, num_folds: int) -> Callable[[], list[Any]]:
@@ -1107,6 +1116,7 @@ def build_set_fold(inputs: RunInputs, fold: int, fold_split: FoldSplit) -> FoldS
             "classes": _jsonable(head.classes),
             "metrics": _jsonable(metrics(head)),
             "feature_dim": int(feature_dim),
+            "features": inputs.feature_recipe,
         }
 
     return FoldSetup(
@@ -1825,6 +1835,24 @@ def live_encoder_spec(plan: Plan) -> dict[str, Any]:
         "image_pad_value": dense.image_pad_value,
         "attention_blocks": tuple(dense.attention_blocks),
         "attention_include_registers": bool(dense.attention_include_registers),
+    }
+
+
+def feature_recipe(plan: Plan, extraction: PreprocessingConfig) -> dict[str, Any] | None:
+    """What a set-shape bundle records as its features (``preprocessing.json``'s
+    ``features``): the plan's ``features.encoder``, the ``extraction`` the run extracted
+    with (:func:`~soma.pipeline.extraction.resolve_pipeline_preprocessing`, filled in) and
+    ``features.spacing_policy``, as plain values in the shape of ``features``, so
+    ``hydrate(FeaturesConfig, recipe)`` reads them back. ``execution`` and ``cache`` are
+    left out: they change how features are made, not which. ``None`` when the plan names
+    no encoder."""
+    features = plan.features
+    if features.encoder is None:
+        return None
+    return {
+        "encoder": plain(features.encoder),
+        "extraction": plain(extraction),
+        "spacing_policy": features.spacing_policy,
     }
 
 

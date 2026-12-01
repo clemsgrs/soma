@@ -166,25 +166,55 @@ is a directory of four files:
   adaptor (``normalization`` / ``projection``) is stored here as buffers.
 - ``model.json``: how to rebuild the model before the weights load: its shape,
   the builder and the builder's arguments (aggregator or decoder, task head,
-  adaptor sections, and the encoder of a live run).
+  adaptor sections, and the encoder of a live run). It also records the learner
+  that trained the model (see below).
 - ``preprocessing.json``: what scoring needs beyond the model: the task family,
   class names, target schema, metrics, and for grid runs the grid geometry, read
   spacing, tile size and ``encoder``, the recipe of the encoder the grids came
   from (the :func:`soma.extract.live_encoder` arguments). A detection bundle also
   records the score threshold chosen on tune, the matching distance and the class
-  scheme (``class_scheme``, see :ref:`detection-classes`).
+  scheme (``class_scheme``, see :ref:`detection-classes`). A set-shape bundle
+  records how its features were made in ``features`` (see below).
 - ``provenance.json``: the soma, slide2vec and hs2p versions, the component
   record (see :ref:`component-record`), the selected epoch and its monitor
   (``selection_monitor``: the ``tune/`` name and its value), the fold
   (``fold``, ``num_folds``), the run id and the identity of the feature source
-  (the cache key and feature identity, not a path). ``fold_assignments`` is the
+  (``feature_source``, see below). ``fold_assignments`` is the
   SHA-256 of the split of each sample in the fold, as the splits table assigns
   them (:meth:`soma.data.FoldSplit.assignments_digest`). ``soma predict`` with
   ``cohort.fold: bundle`` checks it (see :ref:`whole-slide-own-fold`).
 
+The learner, in ``model.json``, is ``learner: {class, leaf}``:
+
+- ``class`` is the dotted path of the learner class, for example
+  ``soma.learn.mil.MILLearner``. Every bundle records it.
+- ``leaf`` is the registry leaf the run built the learner from:
+  ``{name, params}``, with the ``learner.name`` of the config and the learner's
+  own params. The model sections, the optimizer and the scheduler are not part
+  of it. For example, ``{"name": "mil", "params": {"loss": null,
+  "checkpoint_cox_window": false}}``. A learner built by hand and saved with
+  :func:`soma.save` has no leaf (``null``).
+
+The feature recipe, in a set-shape ``preprocessing.json``, is
+``features: {encoder, extraction, spacing_policy}``. It holds the run's
+``features.encoder``, the ``features.extraction`` the run extracted with (in
+full, with the values soma filled in) and ``features.spacing_policy``, in the
+shape of the config's ``features`` section. ``features.execution`` and
+``features.cache`` are not part of it: they change how the features are made,
+not which. A run handed its features (``--feature-dir`` or a ``source``) records
+``features: null``, and a bundle saved by hand has no ``features`` key.
+
+The feature source, in ``provenance.json``, is ``feature_source``. It always
+holds ``type``, the dotted path of the source class. When the source reads a
+soma feature cache, it also copies the cache entry's ``cache_metadata.json``:
+``cache_key``, ``artifact_kind``, ``encoder_name``, ``feature_type``, ``dtype``
+and ``feature_identity`` (``{slide2vec_version, identity}``). It records no path.
+
 :func:`soma.load` rebuilds the model in eval mode and returns a
-:class:`soma.ModelBundle` with ``model``, ``preprocessing``, ``provenance`` and
-the ``path`` it was loaded from. A live run's frozen encoder is built when the
+:class:`soma.ModelBundle` with ``model``, ``preprocessing``, ``provenance``,
+the ``path`` it was loaded from and ``learner``, the learner record of
+``model.json`` (``None`` for a bundle written before soma recorded it). A live
+run's frozen encoder is built when the
 bundle loads, so missing encoder weights fail at load time. A bundle written by
 another soma major version is refused; another minor or patch version loads with
 a warning::

@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from soma.pipeline.layout import (
     read_test_results,
     register_test_result,
     resolve_managed_output_paths,
+    source_identity,
     update_run_index,
     read_run_index,
     compact_run_index,
@@ -1480,3 +1482,58 @@ def test_experiment_spec_roundtrips_through_yaml(tmp_path: Path):
     assert loaded["experiment_id"] == spec.experiment_id
     assert loaded["slug"] == spec.slug
     assert loaded["canonical_spec"]["learner"]["params"]["head"]["name"] == "binary_classification"
+
+
+class _PointerSource:
+    """A set source reading a run's ``features`` directory, whose manifest points into
+    the feature cache (what soma.extract returns for a cached extraction)."""
+
+    def __init__(self, feature_dir: Path):
+        self.feature_dir = feature_dir
+        self.feature_manifest_path = feature_dir / "process_list.csv"
+
+
+def _cache_entry(root: Path, key: str) -> Path:
+    entry = root / "cache" / "tile" / key
+    entry.mkdir(parents=True)
+    record = {
+        "cache_key": key,
+        "artifact_kind": "tile_embeddings",
+        "encoder_name": "fake",
+        "feature_type": "tile",
+        "dtype": "float32",
+        "feature_identity": {"slide2vec_version": "7.1.4", "identity": {"encoder": "fake"}},
+        "execution": {"batch_size": 8},
+    }
+    (entry / "cache_metadata.json").write_text(json.dumps(record), encoding="utf-8")
+    return entry
+
+
+def _pointer_dir(root: Path, entries: list[Path]) -> Path:
+    feature_dir = root / "run" / "features"
+    feature_dir.mkdir(parents=True)
+    rows = ["sample_id,feature_status,cache_dir"]
+    rows += [f"s{i},success,{entry}" for i, entry in enumerate(entries)] + ["empty,empty,"]
+    (feature_dir / "process_list.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return feature_dir
+
+
+def test_source_identity_follows_the_manifest_into_the_feature_cache(tmp_path: Path):
+    entry = _cache_entry(tmp_path, "abc")
+    identity = source_identity(_PointerSource(_pointer_dir(tmp_path, [entry, entry])))
+
+    # The entry's record, not its execution settings or its location.
+    assert identity == {
+        "type": f"{__name__}._PointerSource",
+        "cache_key": "abc",
+        "artifact_kind": "tile_embeddings",
+        "encoder_name": "fake",
+        "feature_type": "tile",
+        "dtype": "float32",
+        "feature_identity": {"slide2vec_version": "7.1.4", "identity": {"encoder": "fake"}},
+    }
+
+
+def test_source_identity_names_only_the_type_when_the_manifest_points_into_several_entries(tmp_path: Path):
+    entries = [_cache_entry(tmp_path, "abc"), _cache_entry(tmp_path, "def")]
+    assert source_identity(_PointerSource(_pointer_dir(tmp_path, entries))) == {"type": f"{__name__}._PointerSource"}

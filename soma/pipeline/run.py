@@ -39,6 +39,7 @@ from soma.pipeline.build import (
     build_fold,
     check_unpredicted,
     extraction_options,
+    feature_recipe,
     live_encoder_for,
     load_pipeline_data,
 )
@@ -450,6 +451,8 @@ class Pipeline:
             ),
             components=components,
             rois=context.rois,
+            # A handed source's features were made elsewhere: the plan does not say how.
+            feature_recipe=None if self._source is not None else feature_recipe(plan, preprocessing),
         )
 
     def _features(self, run_dir: Path) -> RunFeatures:

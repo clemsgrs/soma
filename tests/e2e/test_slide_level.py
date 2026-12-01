@@ -10,12 +10,16 @@ import pandas as pd
 import pytest
 import yaml
 
+import soma
 from soma.cli import main as soma_main
 
 from tests.e2e.harness import (
     CPU_EXECUTION,
     CPU_LOADER,
+    MIL_LEARNER_RECORD,
     PROBE_SCENARIO_LR,
+    check_feature_recipe,
+    check_feature_source,
     init_config,
     learner_section,
     run_preset,
@@ -151,6 +155,23 @@ def test_slide_classification_is_learned_cached_and_repeatable(
         artifact.check_equal(f"cold/files/{name}", (cold.run_dir / name).is_file(), True)
     artifact.check_equal("cold/files/no_best_model_pt", (cold.run_dir / "best_model.pt").exists(), False)
     artifact.check_equal("cold/bundle/no_html_report", (cold.run_dir / "report.html").exists(), False)
+    # What a later prediction needs to rebuild the features and the learner: the recipe,
+    # the identity of the cache entry the features came from, and the learner's leaf.
+    check_feature_recipe(artifact, "cold/bundle/feature_recipe", cold)
+    check_feature_source(
+        artifact, "cold/bundle/feature_source", cold.run_dir / "bundle", tmp_path / "cache" / PINNED_SLIDE_CACHE_KEYS[0]
+    )
+    artifact.check_equal(
+        "warm/bundle/feature_source_is_cold",
+        json.loads((warm.run_dir / "bundle" / "provenance.json").read_text())["feature_source"]
+        == json.loads((cold.run_dir / "bundle" / "provenance.json").read_text())["feature_source"],
+        True,
+    )
+    artifact.check_equal(
+        "cold/bundle/learner",
+        soma.load(cold.run_dir / "bundle").learner,
+        MIL_LEARNER_RECORD,
+    )
     artifact.assert_passed()
 
 

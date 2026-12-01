@@ -416,6 +416,13 @@ def test_custom_learner_by_dotted_path_trains_through_cli(
     artifact.check_equal("provenance/learner/object", recorded["object"], learner)
     artifact.check_equal("provenance/learner/source_sha256", recorded["source_sha256"], source_sha256)
     artifact.check_equal("provenance/learner/fingerprint", recorded["fingerprint"], source_sha256)
+    # The bundle records the leaf the learner was built from: its dotted path and its own
+    # params, without the model's leaves, the optimizer and the scheduler.
+    artifact.check_equal(
+        "bundle/learner",
+        json.loads((run.run_dir / "bundle" / "model.json").read_text())["learner"],
+        {"class": learner, "leaf": {"name": learner, "params": {"weight": 0.01}}},
+    )
 
     artifact.record_run("run", run)
     artifact.check_training_reduced_loss("run", run)
@@ -495,6 +502,13 @@ def test_custom_grid_learner_by_dotted_path_trains_through_cli(
     }
     run = run_soma(config, tmp_path / "config.yaml")
 
+    # soma.save is shared by both shapes, so a grid bundle records its learner's leaf too.
+    learner = "tests.e2e.test_extension.SmoothGridLearner"
+    artifact.check_equal(
+        "bundle/learner",
+        json.loads((run.run_dir / "bundle" / "model.json").read_text())["learner"],
+        {"class": learner, "leaf": {"name": learner, "params": {"weight": 0.1}}},
+    )
     artifact.record_run("run", run)
     artifact.check_training_reduced_loss("run", run)
     artifact.check_at_least("custom_training_steps", CALLS["smooth_grid"], epochs)

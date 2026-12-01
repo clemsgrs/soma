@@ -87,6 +87,9 @@ def test_a_fit_round_trips_through_its_bundle(tmp_path: Path):
     # soma.fit's default monitor, under its split.
     assert bundle.provenance["selection_monitor"] == ["tune/loss", result.selection_monitor[1]]
     assert bundle.provenance["soma_version"] == soma.__version__
+    # Saved by hand: the learner soma.fit wrapped the model in records its class, and no
+    # registry leaf, since no pipeline built it from one.
+    assert bundle.learner == {"class": "soma.learn.mil.MILLearner", "leaf": None}
     # The fitted adaptor rides in the weights as buffers, so the loaded model scores the
     # same features the fitted one did.
     original = result.learner.model.eval()
@@ -107,6 +110,21 @@ def test_the_bundle_holds_the_full_state_dict_and_a_rebuild_recipe(tmp_path: Pat
     assert recipe["shape"] == "set"
     assert recipe["builder"] == "soma.pipeline.build.build_set_model"
     assert json.loads((path / "preprocessing.json").read_text()) == {}
+
+
+def test_a_bundle_written_before_the_learner_record_still_loads(tmp_path: Path):
+    result, fold = _fitted(tmp_path)
+    path = soma.save(result, tmp_path / "bundle")
+    recipe = json.loads((path / "model.json").read_text())
+    del recipe["learner"]
+    (path / "model.json").write_text(json.dumps(recipe))
+
+    bundle = soma.load(path)
+    assert bundle.learner is None
+    original = result.learner.model.eval()
+    assert soma.predict(bundle.model, fold.tests["test"]).frame.equals(
+        soma.predict(original, fold.tests["test"]).frame
+    )
 
 
 def test_saving_over_a_bundle_replaces_it_and_leaves_no_staging_behind(tmp_path: Path):
