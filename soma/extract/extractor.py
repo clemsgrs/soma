@@ -30,6 +30,7 @@ from soma.extract.cache import (
     recorded_identity,
     pooled_extraction_geometry,
     build_tile_artifacts_from_cache_payload,
+    invalidate_sample_identities,
     preprocessing_backend_provenance,
     record_empty_sample_ids,
     record_feature_dim,
@@ -1454,6 +1455,11 @@ class _PooledFeatureExtractor:
         progress.report("soma.aggregation.started", aggregated=sorted(empty_sample_ids))
         if not selected_loaded:
             return
+        # As in _populate_tile_cache: every patient of these slides is written again, and
+        # is unsigned until its embedding is committed, once every patient is encoded.
+        patient_cache = invalidate_sample_identities(
+            patient_cache, sorted({patient_id_map[loaded.slide.sample_id] for loaded in selected_loaded})
+        )
         slide_exec = execution_options(
             self._execution,
             encoder_name=model_name,
@@ -1596,6 +1602,12 @@ class _PooledFeatureExtractor:
         )
         try:
             if selected_loaded:
+                # Nothing may vouch for these samples while slide2vec may replace their
+                # features: a failure from here on leaves them unsigned, so no later run
+                # serves what slide2vec left under their names.
+                cache_resolution = invalidate_sample_identities(
+                    cache_resolution, [loaded.slide.sample_id for loaded in selected_loaded]
+                )
                 with _slide2vec_output_dir(cache_resolution) as output_dir:
                     execution = execution_options(
                         self._execution,
@@ -1650,6 +1662,10 @@ class _PooledFeatureExtractor:
         )
         try:
             if selected_loaded:
+                # As in _populate_tile_cache: unsigned until their features are committed.
+                cache_resolution = invalidate_sample_identities(
+                    cache_resolution, [loaded.slide.sample_id for loaded in selected_loaded]
+                )
                 execution = execution_options(
                     self._execution,
                     encoder_name=encoder_name,
@@ -1710,6 +1726,11 @@ class _PooledFeatureExtractor:
             # The second pass, over the tile features the first one cached.
             progress.report("soma.aggregation.started", aggregated=sorted(empty_sample_ids & slide_missing))
         if selected_loaded:
+            # As in _populate_tile_cache: unsigned until their embeddings are committed,
+            # which happens per shard or only once every slide is aggregated.
+            slide_cache = invalidate_sample_identities(
+                slide_cache, [loaded.slide.sample_id for loaded in selected_loaded]
+            )
             slide_execution = execution_options(
                 self._execution,
                 encoder_name=model_name,
