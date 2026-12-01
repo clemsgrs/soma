@@ -125,6 +125,15 @@ def test_records_must_name_each_sample_once(records, message):
         predict_loader(source, records, head=_head())
 
 
+def test_records_with_an_unsafe_sample_id_are_refused():
+    # The id can become a file name (SaveAttention writes <dir>/<sample_id>.npz), so a
+    # hand-built record gets the frame's filename-safe check, even when the source serves it.
+    source = from_arrays({"../x": torch.zeros(2, D)})
+
+    with pytest.raises(ValueError, match="Unsafe sample_id"):
+        predict_loader(source, [SampleRecord("../x")], head=_head())
+
+
 def test_records_are_sample_records_or_a_frame():
     _, source = _cohort_and_source(2)
 

@@ -14,7 +14,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from soma.data import Cohort, SampleRecord, require_coverage
-from soma.data.validation import validate_sample_ids
+from soma.data.validation import ensure_filename_safe_id, validate_sample_ids
 from soma.learn.bag_dataset import BagDataset, HierarchicalBagDataset
 from soma.learn.collate import bag_collate_fn, hierarchical_bag_collate_fn
 from soma.learn.sample_dataset import SampleDataset, sample_collate_fn
@@ -191,6 +191,8 @@ def _records_to_predict(records: Sequence[SampleRecord] | pd.DataFrame) -> list[
                 "records are a cohort's records (SampleRecord objects, such as cohort.records) or a "
                 f"frame with a sample_id column; got {type(records).__name__}"
             )
+        for record in listed:
+            ensure_filename_safe_id(record.sample_id)
     counts = Counter(record.sample_id for record in listed)
     duplicates = sorted(sample_id for sample_id, count in counts.items() if count > 1)
     if duplicates:
@@ -252,8 +254,8 @@ def predict_loader(
 
     Raises:
         ValueError: For a grid source or a grid head (predict whole slides with
-            :func:`soma.predict_slides`), a sample the source does not serve, or a
-            sample listed twice.
+            :func:`soma.predict_slides`), a sample the source does not serve, a
+            sample listed twice, or a sample id that is not a bare file name.
         TypeError: When ``records`` are neither records nor a frame.
     """
     if _is_grid_source(source):
