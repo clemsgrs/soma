@@ -426,8 +426,8 @@ cross-validated run.
   call again.
 - The learner is rebuilt as the run built it, so a custom ``predict_step``
   runs. A learner built by hand that overrides ``predict_step``,
-  ``forward_batch`` or ``transfer_batch`` is refused, and so is a learner with
-  parameters of its own, outside its model. Use
+  ``forward_batch``, ``transfer_batch`` or ``head`` is refused, and so is a
+  learner with parameters of its own, outside its model. Use
   :func:`soma.learn.predict_loader` and ``soma.predict(learner, loader)`` for
   them.
 

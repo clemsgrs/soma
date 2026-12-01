@@ -84,6 +84,14 @@ class HalvedFeaturesLearner(MILLearner):
         return dataclasses.replace(batch, features=batch.features / 2)
 
 
+class OtherHeadLearner(MILLearner):
+    """Overrides ``head`` alone, which ``predict_step`` and ``soma.predict`` read."""
+
+    @property
+    def head(self):
+        return super().head
+
+
 def mean_pool_model(*, feature_dim: int, aggregator: str):
     """A builder of one's own, whose aggregator argument is a registry name, not a leaf."""
     return build_set_model(
@@ -197,7 +205,8 @@ def test_a_leaf_that_does_not_resolve_to_the_recorded_class_is_refused(tmp_path,
 
 
 @pytest.mark.parametrize(
-    ("learner", "hook"), [(DoubledLogitsLearner, "forward_batch"), (HalvedFeaturesLearner, "transfer_batch")]
+    ("learner", "hook"),
+    [(DoubledLogitsLearner, "forward_batch"), (HalvedFeaturesLearner, "transfer_batch"), (OtherHeadLearner, "head")],
 )
 def test_a_learner_built_by_hand_that_overrides_a_prediction_hook_is_refused(tmp_path, learner, hook):
     bundle = _set_bundle(tmp_path / "run" / "bundle", learner=learner)
@@ -237,9 +246,14 @@ def test_a_learner_with_parameters_of_its_own_is_refused(tmp_path):
 
     bundle = _set_bundle(tmp_path / "run" / "bundle", learner=trained)
 
-    refusal = r"(?s)ScaledLearner, which has parameters of its own outside its model \(scale\).*soma\.predict\("
-    with pytest.raises(ValueError, match=refusal):
+    refusal = (
+        r"ScaledLearner, which has parameters of its own outside its model \(scale\)\. The bundle "
+        r"holds the model's weights alone, so it cannot reproduce the predictions of this learner\. "
+        r"Predict with the fitted learner itself: soma\.predict\(learner, loader\)\. Or restore"
+    )
+    with pytest.raises(ValueError, match=refusal) as refused:
         _predict(tmp_path, bundle, ["a"], _bags(["a"]))
+    assert "soma.load" not in str(refused.value)
 
 
 def test_a_patient_level_run_predicts_its_test_patients_as_it_did(tmp_path):
@@ -398,6 +412,18 @@ def test_a_relaunch_with_a_changed_bundle_is_refused(tmp_path):
 
     with pytest.raises(ValueError, match=r"run/bundle changed since its predictions were written into it"):
         soma.predict_cohort(output_dir=tmp_path / "out", bundles=bundle, records=records, source=source)
+
+
+def test_a_bundle_directory_is_refused_as_the_output_dir_and_left_as_it_was(tmp_path):
+    """Its ``provenance.json`` holds the selected epoch and the fold record."""
+    bundle = _set_bundle(tmp_path / "run" / "bundle")
+    records = _records(tmp_path / "r.csv", ["a"])
+    provenance = (bundle / "provenance.json").read_bytes()
+
+    with pytest.raises(ValueError, match=r"Refusing to predict into .*run/bundle: it is a bundle directory"):
+        soma.predict_cohort(output_dir=bundle, bundles=bundle, records=records, source=_bags(["a"]))
+    assert (bundle / "provenance.json").read_bytes() == provenance
+    assert not (bundle / "plan.yaml").exists()
 
 
 def test_a_relaunch_with_another_feature_cache_is_refused(tmp_path):

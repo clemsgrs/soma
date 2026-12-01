@@ -1550,6 +1550,17 @@ def test_a_bundle_changed_in_place_is_refused_in_the_same_directory(tmp_path, tw
         soma.predict_slides(output_dir=output_dir, bundles=bundle, records=two_slides, **RESUME)
 
 
+def test_a_bundle_directory_is_refused_as_the_output_dir_and_left_as_it_was(tmp_path, two_slides):
+    """Its ``provenance.json`` holds the selected epoch and the fold record."""
+    bundle = save_bundle(tmp_path / "run" / "bundle")
+    provenance = (bundle / "provenance.json").read_bytes()
+
+    with pytest.raises(ValueError, match=r"Refusing to predict into .*run/bundle: it is a bundle directory"):
+        soma.predict_slides(output_dir=bundle, bundles=bundle, records=two_slides, **RESUME)
+    assert (bundle / "provenance.json").read_bytes() == provenance
+    assert not (bundle / "plan.yaml").exists()
+
+
 # --- the cohort ----------------------------------------------------------------------- #
 
 

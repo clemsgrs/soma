@@ -654,6 +654,18 @@ def _differences(saved: Any, current: Any, where: str = "") -> list[str]:
     return [] if saved == current else [where]
 
 
+def _guard_not_a_bundle(output_dir: Path) -> None:
+    """Refuse an ``output_dir`` that is a bundle directory: the predictions would replace
+    its ``provenance.json``."""
+    from soma.learn.bundle import MODEL
+
+    if (output_dir / MODEL).is_file():
+        raise ValueError(
+            f"Refusing to predict into {output_dir}: it is a bundle directory (it holds {MODEL}). "
+            "Use another predict.output_dir."
+        )
+
+
 def _guard_plan(output_dir: Path, plan: Mapping[str, Any]) -> None:
     """Refuse a launch whose plan differs from the one ``output_dir`` was written with,
     but for the keys a relaunch may change; log a changed ``batch_size``."""
@@ -884,6 +896,7 @@ def _run(plan: dict[str, Any]) -> pd.DataFrame:
                 f"slide(s) have none: {bare}. Add their mask_path to {plan['cohort']['records']}, "
                 "or set predict.restrict_to_mask: false."
             )
+    _guard_not_a_bundle(output_dir)
     _guard_plan(output_dir, plan)
     identities = _identities(plan)
     if folds is not None:

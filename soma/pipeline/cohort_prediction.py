@@ -54,6 +54,7 @@ from soma.pipeline.slide_prediction import (
     _cohort,
     _differences,
     _guard_bundles,
+    _guard_not_a_bundle,
     _identities,
     _subset,
     bundle_names,
@@ -75,9 +76,10 @@ NOT_IN_SOURCE = "not in the source"
 RELAUNCH_KEYS = ("devices", "num_workers", "batch_size")
 #: The unit of a bundle that predicts one row per patient.
 PATIENT_UNIT = "patient"
-#: The learner methods a prediction runs through: ``soma.predict`` calls ``transfer_batch``
-#: then ``predict_step``, and ``MILLearner.predict_step`` calls ``forward_batch``.
-PREDICTION_HOOKS = ("predict_step", "forward_batch", "transfer_batch")
+#: The learner members a prediction runs through: ``soma.predict`` calls ``transfer_batch``
+#: then ``predict_step``, ``MILLearner.predict_step`` calls ``forward_batch``, and both read
+#: ``head``.
+PREDICTION_HOOKS = ("predict_step", "forward_batch", "transfer_batch", "head")
 
 
 def predict_cohort(
@@ -138,10 +140,10 @@ def predict_cohort(
     The learner is rebuilt from the bundle's record, so a learner that overrides
     ``predict_step`` predicts as it did in its run. A bundle with no record uses the
     default learner. A learner built by hand records no leaf to rebuild it from: if its
-    class overrides ``predict_step``, ``forward_batch`` or ``transfer_batch``, the bundle
-    is refused. So is a learner with parameters of its own, outside its model: the bundle
-    holds the model's weights alone. Predict them with ``soma.predict(learner, loader)``
-    instead.
+    class overrides ``predict_step``, ``forward_batch``, ``transfer_batch`` or ``head``,
+    the bundle is refused. So is a learner with parameters of its own, outside its model:
+    the bundle holds the model's weights alone. Predict them with
+    ``soma.predict(learner, loader)`` instead.
 
     A relaunch into the same ``output_dir`` skips the bundles whose
     ``predictions.parquet`` exists, and returns their predictions as written.
@@ -149,8 +151,9 @@ def predict_cohort(
     Raises:
         ValueError: For a grid bundle, bundles of different units or feature
             dimensions, more than one device, a learner that cannot be rebuilt, a fold
-            that does not match ``splits``, or an ``output_dir`` written with another plan,
-            other bundles, another feature source or other samples.
+            that does not match ``splits``, an ``output_dir`` that is a bundle directory, or
+            an ``output_dir`` written with another plan, other bundles, another feature
+            source or other samples.
     """
     plan, infos = _resolve(
         output_dir=output_dir,
@@ -314,6 +317,7 @@ def _run(plan: dict[str, Any], infos: Sequence[Mapping[str, Any]], source: Any) 
 
     output_dir = Path(plan["predict"]["output_dir"])
     targets, folds = _work(plan, unit=infos[0]["unit"])
+    _guard_not_a_bundle(output_dir)
     _guard_plan(output_dir, plan)
     identities = _identities(plan)
     if folds is not None:
@@ -571,9 +575,10 @@ def _predict(info: Mapping[str, Any], source: Any, ids: Sequence[str], *, batch_
         recorded = f"{type(learner).__module__}.{type(learner).__qualname__}"
         raise ValueError(
             f"bundle {info['path']} was trained with the learner {recorded}, which has parameters "
-            f"of its own outside its model ({', '.join(own)}): the bundle holds the model's "
-            "weights alone, so the learner rebuilt from it would not predict as it did. "
-            f"{_by_hand(Path(info['path']), recorded)}"
+            f"of its own outside its model ({', '.join(own)}). The bundle holds the model's "
+            "weights alone, so it cannot reproduce the predictions of this learner. Predict with "
+            "the fitted learner itself: soma.predict(learner, loader). Or restore the learner's "
+            "own state before you predict."
         )
     loader: Any = ()
     if ids:
