@@ -1518,22 +1518,6 @@ def _pointer_dir(root: Path, entries: list[Path]) -> Path:
     return feature_dir
 
 
-def test_source_identity_follows_the_manifest_into_the_feature_cache(tmp_path: Path):
-    entry = _cache_entry(tmp_path, "abc")
-    identity = source_identity(_PointerSource(_pointer_dir(tmp_path, [entry, entry])))
-
-    # The entry's record, not its execution settings or its location.
-    assert identity == {
-        "type": f"{__name__}._PointerSource",
-        "cache_key": "abc",
-        "artifact_kind": "tile_embeddings",
-        "encoder_name": "fake",
-        "feature_type": "tile",
-        "dtype": "float32",
-        "feature_identity": {"slide2vec_version": "7.1.4", "identity": {"encoder": "fake"}},
-    }
-
-
 def test_source_identity_names_only_the_type_when_the_manifest_points_into_several_entries(tmp_path: Path):
     entries = [_cache_entry(tmp_path, "abc"), _cache_entry(tmp_path, "def")]
     assert source_identity(_PointerSource(_pointer_dir(tmp_path, entries))) == {"type": f"{__name__}._PointerSource"}

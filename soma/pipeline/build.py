@@ -1841,11 +1841,13 @@ def live_encoder_spec(plan: Plan) -> dict[str, Any]:
 def feature_recipe(plan: Plan, extraction: PreprocessingConfig) -> dict[str, Any] | None:
     """What a set-shape bundle records as its features (``preprocessing.json``'s
     ``features``): the plan's ``features.encoder``, the ``extraction`` the run extracted
-    with (:func:`~soma.pipeline.extraction.resolve_pipeline_preprocessing`, filled in) and
+    with (:func:`~soma.pipeline.extraction.resolve_pipeline_preprocessing`, filled in, and
+    with segmentation ``precomputed_mask`` where :func:`soma.extract` switched to it) and
     ``features.spacing_policy``, as plain values in the shape of ``features``, so
     ``hydrate(FeaturesConfig, recipe)`` reads them back. ``execution`` and ``cache`` are
-    left out: they change how features are made, not which. ``None`` when the plan names
-    no encoder."""
+    left out: a prediction takes them from its own config. ``execution.precision`` and
+    ``cache.dtype`` do change the features; the bundle's ``feature_source`` records them
+    (``cache_key``, ``dtype``), not the recipe. ``None`` when the plan names no encoder."""
     features = plan.features
     if features.encoder is None:
         return None

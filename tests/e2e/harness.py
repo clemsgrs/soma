@@ -234,7 +234,9 @@ def check_feature_recipe(artifact: Artifact, name: str, run: Run) -> dict[str, A
     """The run's bundle records how its features were made, in ``preprocessing.json``'s
     ``features``: the plan's ``encoder``, its ``extraction`` resolved as the run extracted
     with it, and its ``spacing_policy``. Read back from JSON, they hydrate into a
-    ``FeaturesConfig`` with the plan's values. Returns the recorded recipe."""
+    ``FeaturesConfig`` with the plan's values. This holds for a cohort without a
+    ``mask_path`` on every slide only: one with is tiled with its masks, and the recipe
+    records segmentation ``precomputed_mask``. Returns the recorded recipe."""
     from soma import Plan
     from soma.config import FeaturesConfig, hydrate
     from soma.pipeline.extraction import resolve_pipeline_preprocessing

@@ -199,10 +199,15 @@ The feature recipe, in a set-shape ``preprocessing.json``, is
 ``features: {encoder, extraction, spacing_policy}``. It holds the run's
 ``features.encoder``, the ``features.extraction`` the run extracted with (in
 full, with the values soma filled in) and ``features.spacing_policy``, in the
-shape of the config's ``features`` section. ``features.execution`` and
-``features.cache`` are not part of it: they change how the features are made,
-not which. A run handed its features (``--feature-dir`` or a ``source``) records
-``features: null``, and a bundle saved by hand has no ``features`` key.
+shape of the config's ``features`` section. When every slide has a
+``mask_path``, soma tiles the slides with these masks, so the recorded
+segmentation method is ``precomputed_mask``. ``features.execution`` and
+``features.cache`` are not part of it: a prediction takes them from its own
+config. Two of their settings do change the features: ``execution.precision``
+and ``cache.dtype``. The recipe does not record them. The ``feature_source``
+record covers them, through its ``cache_key`` and ``dtype``. A run handed its
+features (``--feature-dir`` or a ``source``) records ``features: null``, and a
+bundle saved by hand has no ``features`` key.
 
 The feature source, in ``provenance.json``, is ``feature_source``. It always
 holds ``type``, the dotted path of the source class. When the source reads a

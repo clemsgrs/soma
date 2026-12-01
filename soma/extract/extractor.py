@@ -9,7 +9,6 @@ import json
 import os
 import shutil
 import tempfile
-from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Collection, Iterator, Sequence
 
@@ -72,6 +71,7 @@ from soma.extract.slide_aggregation_spawn import spawn_slide_aggregation_workers
 from soma.extract.cache._types import PACKED_FILENAME
 from soma.extract.cache.keys import _jsonable
 from soma.data import CachedSetSource, ImageManifest
+from soma.extract.preprocessing.resolution import prefer_precomputed_masks
 from soma.extract.preprocessing.supplied_coordinates import stage_supplied_coordinates
 from soma.extract.slide2vec_adapter import (
     LoadedTiling,
@@ -317,16 +317,7 @@ class _PooledFeatureExtractor:
 
     def _effective_preprocessing(self) -> PreprocessingConfig:
         """Resolve preprocessing, then prefer precomputed masks when every slide has one."""
-        preprocessing = self._resolved_preprocessing()
-        has_precomputed_masks = all(
-            record.mask_path is not None for record in self._images
-        )
-        if has_precomputed_masks and preprocessing.segmentation.method != "precomputed_mask":
-            return replace(
-                preprocessing,
-                segmentation=replace(preprocessing.segmentation, method="precomputed_mask"),
-            )
-        return preprocessing
+        return prefer_precomputed_masks(self._resolved_preprocessing(), self._images)
 
     def _resolved_output(self) -> dict[str, object]:
         encoder_info = encoder_registry.info(self._encoder.name)

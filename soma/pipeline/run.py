@@ -27,6 +27,7 @@ from soma import extract
 from soma._internal.logging import ensure_default_logging
 from soma._internal.atomic_io import atomic_write_json
 from soma.extract.cache import resolve_cache_root
+from soma.extract.preprocessing.resolution import prefer_precomputed_masks
 from soma.config import ExperimentConfig
 from soma.data import AnnotationManifest, Cohort, FoldSplit, GridSource, ImageManifest, TileImageSource
 from soma.extract import ExtractionProgress, RoiSet
@@ -39,6 +40,7 @@ from soma.pipeline.build import (
     build_fold,
     check_unpredicted,
     extraction_options,
+    extraction_unit,
     feature_recipe,
     live_encoder_for,
     load_pipeline_data,
@@ -426,6 +428,10 @@ class Pipeline:
             if dense is None and preprocessing.tiling is not None:
                 dense = resolve_pipeline_dense(plan)
         Console().print(build_run_summary_panel(plan=plan, preprocessing=preprocessing, feature_store=context.source))
+        extracted_with = preprocessing
+        if plan.shape == "set" and extraction_unit(plan) == "slide":
+            # soma.extract tiles whole slides with their own masks when every slide has one.
+            extracted_with = prefer_precomputed_masks(preprocessing, self._image_manifest)
         return RunInputs(
             plan=plan,
             preprocessing=preprocessing,
@@ -452,7 +458,7 @@ class Pipeline:
             components=components,
             rois=context.rois,
             # A handed source's features were made elsewhere: the plan does not say how.
-            feature_recipe=None if self._source is not None else feature_recipe(plan, preprocessing),
+            feature_recipe=None if self._source is not None else feature_recipe(plan, extracted_with),
         )
 
     def _features(self, run_dir: Path) -> RunFeatures:
