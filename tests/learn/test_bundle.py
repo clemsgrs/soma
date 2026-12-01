@@ -112,6 +112,23 @@ def test_the_bundle_holds_the_full_state_dict_and_a_rebuild_recipe(tmp_path: Pat
     assert json.loads((path / "preprocessing.json").read_text()) == {}
 
 
+def test_a_learner_defined_by_the_launch_script_is_recorded_under_main(tmp_path: Path):
+    """A spawned fold worker runs the launch script as ``__mp_main__``. A learner class
+    the script defines is recorded as ``__main__.<qualname>``, as the launch process and
+    the component record name it."""
+    result, _ = _fitted(tmp_path)
+
+    class ScriptLearner(type(result.learner)):
+        pass
+
+    ScriptLearner.__module__ = "__mp_main__"
+    result.learner.__class__ = ScriptLearner
+    path = soma.save(result, tmp_path / "bundle")
+
+    learner = json.loads((path / "model.json").read_text())["learner"]
+    assert learner["class"] == f"__main__.{ScriptLearner.__qualname__}"
+
+
 def test_a_bundle_written_before_the_learner_record_still_loads(tmp_path: Path):
     result, fold = _fitted(tmp_path)
     path = soma.save(result, tmp_path / "bundle")

@@ -44,6 +44,8 @@ import numpy as np
 import torch
 from torch import nn
 
+from soma._internal.main_module import launch_name
+
 __all__ = ["ModelBundle", "load", "record_builder", "save"]
 
 logger = logging.getLogger(__name__)
@@ -122,7 +124,9 @@ def save(fit, path: str | Path, *, preprocessing: Mapping[str, Any] | None = Non
         "class": _dotted(type(model)),
         "builder": None if recipe is None else recipe["builder"],
         "params": None if recipe is None else _encode(recipe["params"]),
-        "learner": {"class": _dotted(type(learner)), "leaf": getattr(learner, "registry_leaf", None)},
+        # A spawned fold worker runs the launch script as __mp_main__: name its classes as
+        # the launch process (and the component record) does.
+        "learner": {"class": launch_name(_dotted(type(learner))), "leaf": getattr(learner, "registry_leaf", None)},
     }
     monitor_name, monitor_value = fit.selection_monitor
     provenance_json = {

@@ -230,25 +230,31 @@ def check_feature_source(artifact: Artifact, name: str, bundle: Path, cache_entr
     artifact.check_equal(f"{name}/identity_recorded", identity is not None, True)
 
 
-def check_feature_recipe(artifact: Artifact, name: str, run: Run) -> dict[str, Any]:
+def check_feature_recipe(artifact: Artifact, name: str, run: Run, *, supplied_coordinates: bool) -> dict[str, Any]:
     """The run's bundle records how its features were made, in ``preprocessing.json``'s
     ``features``: the plan's ``encoder``, its ``extraction`` resolved as the run extracted
-    with it, and its ``spacing_policy``. Read back from JSON, they hydrate into a
-    ``FeaturesConfig`` with the plan's values. This holds for a cohort without a
-    ``mask_path`` on every slide only: one with is tiled with its masks, and the recipe
-    records segmentation ``precomputed_mask``. Returns the recorded recipe."""
+    with it, its ``spacing_policy`` and ``supplied_coordinates``, whether the manifest
+    named each slide's tile coordinates (then no tiling ran). Read back from JSON, the
+    first three hydrate into a ``FeaturesConfig`` with the plan's values. This holds for a
+    cohort without a ``mask_path`` on every slide only: one with is tiled with its masks,
+    and the recipe records segmentation ``precomputed_mask``. Returns the recorded
+    recipe."""
     from soma import Plan
     from soma.config import FeaturesConfig, hydrate
     from soma.pipeline.extraction import resolve_pipeline_preprocessing
 
-    recipe = json.loads((run.run_dir / "bundle" / "preprocessing.json").read_text()).get("features")
-    artifact.check_equal(f"{name}/keys", sorted(recipe or {}), ["encoder", "extraction", "spacing_policy"])
+    recipe = dict(json.loads((run.run_dir / "bundle" / "preprocessing.json").read_text()).get("features") or {})
+    artifact.check_equal(
+        f"{name}/keys", sorted(recipe), ["encoder", "extraction", "spacing_policy", "supplied_coordinates"]
+    )
+    artifact.check_equal(f"{name}/supplied_coordinates", recipe.get("supplied_coordinates"), supplied_coordinates)
     plan = Plan.from_yaml(run.run_dir / "plan.yaml")
-    features = hydrate(FeaturesConfig, recipe or {})
+    # Not a FeaturesConfig field: it says where the tiles came from, not how to extract.
+    features = hydrate(FeaturesConfig, {k: v for k, v in recipe.items() if k != "supplied_coordinates"})
     artifact.check_equal(f"{name}/encoder", features.encoder == plan.features.encoder, True)
     artifact.check_equal(f"{name}/extraction", features.extraction == resolve_pipeline_preprocessing(plan), True)
     artifact.check_equal(f"{name}/spacing_policy", features.spacing_policy, plan.features.spacing_policy)
-    return recipe or {}
+    return recipe
 
 
 def _round(value: Any) -> Any:

@@ -157,7 +157,7 @@ def test_slide_classification_is_learned_cached_and_repeatable(
     artifact.check_equal("cold/bundle/no_html_report", (cold.run_dir / "report.html").exists(), False)
     # What a later prediction needs to rebuild the features and the learner: the recipe,
     # the identity of the cache entry the features came from, and the learner's leaf.
-    check_feature_recipe(artifact, "cold/bundle/feature_recipe", cold)
+    check_feature_recipe(artifact, "cold/bundle/feature_recipe", cold, supplied_coordinates=False)
     check_feature_source(
         artifact, "cold/bundle/feature_source", cold.run_dir / "bundle", tmp_path / "cache" / PINNED_SLIDE_CACHE_KEYS[0]
     )
@@ -535,6 +535,8 @@ def test_user_supplied_coordinates_replace_tiling(
     artifact.check_equal(
         "cold/no_hs2p_tiling", sorted(p.name for p in tmp_path.glob("**/previews/*/*.jpg")), []
     )
+    # The recipe says the tiles came with the manifest: a later prediction needs them too.
+    check_feature_recipe(artifact, "cold/bundle/feature_recipe", cold, supplied_coordinates=True)
 
     artifact.check_equal(
         "cold/no_scratch_left", sorted(p.name for p in tmp_path.glob("cache/tile/*/.slide2vec-*")), []

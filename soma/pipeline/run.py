@@ -458,7 +458,13 @@ class Pipeline:
             components=components,
             rois=context.rois,
             # A handed source's features were made elsewhere: the plan does not say how.
-            feature_recipe=None if self._source is not None else feature_recipe(plan, extracted_with),
+            feature_recipe=(
+                None
+                if self._source is not None
+                else feature_recipe(
+                    plan, extracted_with, supplied_coordinates=self._image_manifest.supplies_coordinates
+                )
+            ),
         )
 
     def _features(self, run_dir: Path) -> RunFeatures:
