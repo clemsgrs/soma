@@ -24,6 +24,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 import torch.nn.functional as F
@@ -32,6 +33,7 @@ from torch import Tensor, nn
 
 import soma
 from soma.cli import main as soma_main
+from soma.data import CachedSetSource
 from soma.models.decoders.base import Decoder
 from soma.models.decoders.registry import decoder_registry
 from soma.evaluation import Predictions
@@ -46,7 +48,7 @@ from soma.extract.cache import CacheFeatureIdentityMismatch
 from soma.registry import NoParams
 from soma.testing import check_aggregator, check_task_head
 from soma.learn.sample_dataset import SampleBatch
-from tests.e2e.harness import CPU_EXECUTION, CPU_LOADER, learner_section, run_soma, trainer_section
+from tests.e2e.harness import CPU_EXECUTION, CPU_LOADER, learner_section, run_soma, sha256, trainer_section
 from tests.e2e.synthetic import SPACING_UM, make_dense_dataset, make_marker_cohort, make_slide_cohort
 from tests.user_encoders import UserEncoderModule
 
@@ -445,6 +447,41 @@ def test_custom_learner_by_dotted_path_trains_through_cli(
     artifact.check_equal("predictions/extra_column_role", predictions.column_roles["attention_entropy"], "extra")
     artifact.check_equal("predictions/extra_column_finite", bool(np.isfinite(entropy).all()), True)
     artifact.check_equal("predictions/declared_columns", predictions.prediction_columns, ("prob_0", "prob_1", "predicted_label"))
+
+    # soma.predict_cohort rebuilds the learner from the bundle's leaf: its predict_step
+    # runs, and the test samples get the run's own predictions, extra column included.
+    cohort_kwargs = {
+        "records": cohort.manifest("binary_classification"),
+        "splits": cohort.splits_csv,
+        "source": CachedSetSource(run.run_dir / "features"),
+    }
+    predict_steps = CALLS["predict"]
+    predicted = soma.predict_cohort(output_dir=tmp_path / "predicted", bundles=run.run_dir, **cohort_kwargs)
+    (name,) = predicted
+    artifact.check_at_least("predict_cohort/custom_predict_steps", CALLS["predict"] - predict_steps, 1)
+    artifact.check_equal(
+        "predict_cohort/same_bytes_as_run_test",
+        sha256(tmp_path / "predicted" / name / "predictions.parquet"),
+        sha256(run.run_dir / "predictions_test.parquet"),
+    )
+    # The same learner built by hand records no leaf to rebuild it from, and it
+    # overrides predict_step: its bundle is refused, and the message gives the
+    # soma.predict call to use instead.
+    bundle = soma.load(run.run_dir / "bundle")
+    by_hand = soma.save(
+        soma.FitResult(AttentionEntropyLearner(bundle.model, weight=0.01), pd.DataFrame(), 0, ("loss", 0.0), None, 0),
+        tmp_path / "by_hand",
+        preprocessing=bundle.preprocessing,
+    )
+    with pytest.raises(ValueError) as refused:
+        soma.predict_cohort(output_dir=tmp_path / "by_hand_predicted", bundles=by_hand, **cohort_kwargs)
+    message = str(refused.value)
+    artifact.check_equal(
+        "predict_cohort/by_hand_refused",
+        "overrides predict_step" in message and "soma.predict(learner, loader)" in message,
+        True,
+    )
+    artifact.check_equal("predict_cohort/by_hand_wrote_nothing", (tmp_path / "by_hand_predicted").exists(), False)
 
     torch.manual_seed(0)
     check_task_head(

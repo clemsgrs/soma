@@ -1546,7 +1546,7 @@ def test_a_bundle_changed_in_place_is_refused_in_the_same_directory(tmp_path, tw
     shutil.rmtree(bundle)
     save_bundle(tmp_path / "run" / "bundle", seed=1)
 
-    with pytest.raises(ValueError, match=r"bundle .*run/bundle changed since its maps were predicted into it"):
+    with pytest.raises(ValueError, match=r"bundle .*run/bundle changed since its predictions were written into it"):
         soma.predict_slides(output_dir=output_dir, bundles=bundle, records=two_slides, **RESUME)
 
 
