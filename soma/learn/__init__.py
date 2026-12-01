@@ -17,7 +17,7 @@ from soma.learn.learner import (
     resolve_leaf,
     scheduler_registry,
 )
-from soma.learn.loaders import Loaders, loaders
+from soma.learn.loaders import Loaders, loaders, predict_loader
 from soma.learn.mil import MILLearner
 from soma.learn.roi_population import SegmentationRoiPopulation, resolve_segmentation_roi_population
 from soma.learn.roi_sampler import (
@@ -58,6 +58,7 @@ __all__ = [
     "load",
     "loaders",
     "optimizer_registry",
+    "predict_loader",
     "record_builder",
     "resolve_leaf",
     "resolve_segmentation_roi_population",

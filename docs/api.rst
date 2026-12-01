@@ -357,6 +357,41 @@ decoders, encoders, optimizers, ...); ``soma.components("aggregators")`` lists
 one kind's registered components, each with its params and their defaults.
 See :ref:`registering-components` for adding your own.
 
+Predict new samples with a saved model
+--------------------------------------
+
+:func:`soma.learn.predict_loader` builds one loader over the samples to
+predict. It has no fold and reads no target, so the samples need no label and
+no split. Load a fold's bundle and predict the samples of a new cohort:
+
+.. code-block:: python
+
+   import pandas as pd
+
+   import soma
+
+   bundle = soma.load("runs/.../fold_0/bundle")
+   # A sample_id column is enough. Read the ids as text, so 001 stays 001.
+   samples = pd.read_csv("new_cohort.csv", dtype={"sample_id": str}, keep_default_na=False)
+   # source: the features of the new samples, extracted as the bundle's were
+   loader = soma.learn.predict_loader(source, samples, head=bundle.model.task_head)
+   predictions = soma.predict(bundle.model, loader)
+
+``records`` (here ``samples``) are a cohort's records or a frame with a
+``sample_id`` column. The samples are predicted in their order. The batches are
+the ones :func:`soma.learn.loaders` builds for the same samples, without the
+targets. So a fold's test samples get the same predictions as from the fold's
+test loader.
+
+- The source must serve every sample. The loader refuses a sample without
+  features and names it: leave such samples out.
+- A patient-level source serves patient ids. Pass one record per patient, such
+  as ``cohort.collapse("patient_id").records``.
+- The loader is for set-shape models: vectors, bags and hierarchical bags. For
+  a segmentation or detection bundle, use :func:`soma.predict_slides`.
+
+.. autofunction:: soma.learn.predict_loader
+
 Segmentation and detection building blocks
 ------------------------------------------
 

@@ -19,7 +19,7 @@ from soma.models.aggregators import aggregator_registry
 from soma.cli import main as soma_main
 from soma.data import Cohort, from_arrays
 from soma.evaluation import Predictions
-from soma.learn import loaders
+from soma.learn import loaders, predict_loader
 from soma.models.heads.classification import BinaryClassificationHead
 from soma.models.model import MILModel
 
@@ -183,7 +183,8 @@ def test_cli_scores_a_multi_output_regression_parquet(tmp_path, new_artifact):
 
 def test_fit_predict_evaluate_journey_over_user_arrays(tmp_path, new_artifact):
     """The library journey: arrays + a cohort → ``loaders`` → ``fit`` → ``predict`` →
-    ``evaluate``, the same verbs ``Pipeline`` composes."""
+    ``evaluate``, the same verbs ``Pipeline`` composes. Then ``predict_loader`` over the
+    test samples' ids alone (no target, no split) predicts them as the fold did."""
     artifact = new_artifact("verbs_journey")
     dataset_csv, splits_csv = _write_cohort(tmp_path / "cohort")
     cohort = Cohort.from_csv(dataset_csv, splits_csv, targets=["label"])
@@ -200,7 +201,8 @@ def test_fit_predict_evaluate_journey_over_user_arrays(tmp_path, new_artifact):
     head = BinaryClassificationHead(
         input_dim=aggregator.output_dim, num_classes=2, label_map={"benign": 0, "tumor": 1}
     )
-    fold = loaders(from_arrays(bags), cohort, head=head, batch_size=2)
+    source = from_arrays(bags)
+    fold = loaders(source, cohort, head=head, batch_size=2)
     result = soma.fit(
         MILModel(aggregator=aggregator, task_head=head),
         fold.train,
@@ -212,9 +214,17 @@ def test_fit_predict_evaluate_journey_over_user_arrays(tmp_path, new_artifact):
     )
     predictions = soma.predict(result.learner, fold.tests["test"])
     evaluation = soma.evaluate(predictions, cohort.targets("test"), metrics=["auroc", "accuracy"])
+    to_predict = pd.DataFrame({"sample_id": TEST})
+    again = soma.predict(result.learner, predict_loader(source, to_predict, head=head, batch_size=2))
 
     artifact.check_equal("predictions/ids", predictions.sample_ids, TEST)
     artifact.check_equal("predictions/classes", list(predictions.classes), ["benign", "tumor"])
     artifact.check_equal("test/auroc", evaluation.metrics["auroc"], 1.0)
     artifact.check_equal("test/accuracy", evaluation.metrics["accuracy"], 1.0)
+    artifact.check_equal("predict_loader/same_frame", again.frame.equals(predictions.frame), True)
+    artifact.check_equal(
+        "predict_loader/same_columns_and_classes",
+        [list(again.prediction_columns), list(again.classes)],
+        [list(predictions.prediction_columns), list(predictions.classes)],
+    )
     artifact.assert_passed()
