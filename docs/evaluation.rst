@@ -77,7 +77,8 @@ invents a prediction for such a sample:
   before any training. The error names the samples of every fold. With
   ``exclude``, each split is scored over the samples the model predicted. At the
   end of the run, a warning names each split whose coverage is below 1. The
-  run-summary panel and ``soma leaderboard`` show this coverage too (see
+  run-summary panel shows the coverage of the splits in the run summary, and
+  ``soma leaderboard`` shows that of the split it ranks on (see
   :ref:`the summary keys <summary-keys>`).
 
 Next to the predictions of each test split, a slide, patient or tile run writes
