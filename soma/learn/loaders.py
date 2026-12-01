@@ -180,16 +180,17 @@ def _records_to_predict(records: Sequence[SampleRecord] | pd.DataFrame) -> list[
     if isinstance(records, pd.DataFrame):
         validate_sample_ids(records, what="records")
         patients = records["patient_id"] if "patient_id" in records.columns else [None] * len(records)
-        return [
+        listed = [
             SampleRecord(str(sample_id), patient_id=None if pd.isna(patient_id) else str(patient_id))
             for sample_id, patient_id in zip(records["sample_id"], patients)
         ]
-    listed = list(records) if isinstance(records, Iterable) and not isinstance(records, str) else None
-    if listed is None or not all(isinstance(record, SampleRecord) for record in listed):
-        raise TypeError(
-            "records are a cohort's records (SampleRecord objects, such as cohort.records) or a "
-            f"frame with a sample_id column; got {type(records).__name__}"
-        )
+    else:
+        listed = list(records) if isinstance(records, Iterable) and not isinstance(records, str) else None
+        if listed is None or not all(isinstance(record, SampleRecord) for record in listed):
+            raise TypeError(
+                "records are a cohort's records (SampleRecord objects, such as cohort.records) or a "
+                f"frame with a sample_id column; got {type(records).__name__}"
+            )
     counts = Counter(record.sample_id for record in listed)
     duplicates = sorted(sample_id for sample_id, count in counts.items() if count > 1)
     if duplicates:

@@ -114,6 +114,7 @@ def test_a_sample_the_source_does_not_serve_is_refused_by_name():
     [
         (pd.DataFrame({"sample_id": ["s0", "s1", "s0"]}), r"[Dd]uplicate.*\['s0'\]"),
         ([SampleRecord("s0"), SampleRecord("s1"), SampleRecord("s0")], r"[Dd]uplicate.*\['s0'\]"),
+        (pd.DataFrame({"sample_id": [1, "1"]}), r"Duplicate.*\['1'\]"),
         (pd.DataFrame({"slide": ["s0"]}), "sample_id"),
     ],
 )

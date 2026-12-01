@@ -371,7 +371,8 @@ no split. Load a fold's bundle and predict the samples of a new cohort:
    import soma
 
    bundle = soma.load("runs/.../fold_0/bundle")
-   samples = pd.read_csv("new_cohort.csv")  # a sample_id column is enough
+   # A sample_id column is enough. Read the ids as text, so 001 stays 001.
+   samples = pd.read_csv("new_cohort.csv", dtype={"sample_id": str}, keep_default_na=False)
    # source: the features of the new samples, extracted as the bundle's were
    loader = soma.learn.predict_loader(source, samples, head=bundle.model.task_head)
    predictions = soma.predict(bundle.model, loader)
