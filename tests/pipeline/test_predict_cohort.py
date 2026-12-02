@@ -115,12 +115,14 @@ def _dotted(cls: type) -> str:
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
-def _set_bundle(path: Path, *, unit: str = "slide", feature_dim: int = D, learner=None, seed: int = 0) -> Path:
-    """A set-shape bundle with random weights: a mean-pool MIL model, or a patient-level
-    embedding model, wrapped in the ``mil`` learner the pipeline builds unless
-    ``learner(model)`` builds another."""
+def _set_bundle(
+    path: Path, *, unit: str = "slide", feature_dim: int = D, learner=None, seed: int = 0, recipe=None
+) -> Path:
+    """A set-shape bundle with random weights: a mean-pool MIL model, or a patient- or
+    tile-level embedding model, wrapped in the ``mil`` learner the pipeline builds unless
+    ``learner(model)`` builds another. ``recipe`` is the feature recipe it records, if any."""
     torch.manual_seed(seed)
-    if unit == "patient":
+    if unit in ("patient", "tile"):
         model = build_set_model(kind="embedding", feature_dim=feature_dim, head=HEAD)
     else:
         model = build_set_model(
@@ -128,6 +130,8 @@ def _set_bundle(path: Path, *, unit: str = "slide", feature_dim: int = D, learne
         )
     built = record_leaf(MILLearner(model), "mil", {}) if learner is None else learner(model)
     preprocessing = {"shape": "set", "unit": unit, "task_family": "classification", "feature_dim": feature_dim}
+    if recipe is not None:
+        preprocessing["features"] = recipe
     return soma.save(FitResult(built, pd.DataFrame(), 0, ("loss", 0.0), None, 0), path, preprocessing=preprocessing)
 
 
@@ -680,18 +684,12 @@ def test_a_recipe_tiled_with_masks_needs_a_mask_for_every_slide_to_predict(tmp_p
 def test_a_tile_level_recipe_with_masks_needs_no_mask_for_the_images_to_predict(tmp_path):
     """Tile-level extraction reads each row as one pre-cropped image: it never tiles them
     and never reads a mask."""
-    from soma.pipeline.cohort_prediction import _images
-
+    bundle = _set_bundle(tmp_path / "run" / "bundle", unit="tile", feature_dim=3, recipe=_masked_recipe())
     records = _slides(tmp_path, ["s0", "s1"], masks=False)
-    plan = {
-        "cohort": {"records": str(records)},
-        "features": {"supplied_coordinates": False},
-        "extraction": _masked_recipe()["extraction"],
-    }
 
-    images = _images(plan, ["s0", "s1"], unit="tile")
+    predicted = _rebuild(tmp_path, bundle, records)
 
-    assert [entry.sample_id for entry in images] == ["s0", "s1"]
+    assert list(predicted["run"].frame["sample_id"]) == ["s0", "s1"]
 
 
 def test_a_recipe_tiled_without_masks_refuses_slides_to_predict_that_all_have_one(tmp_path):
