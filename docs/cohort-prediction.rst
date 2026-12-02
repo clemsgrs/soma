@@ -277,11 +277,15 @@ bundle predicted its own fold: pass that fold with ``--fold``.
    done
 
 - The metrics are the ones the bundle records (the run's
-  ``evaluation.metrics``). soma finds the bundle through the ``provenance.json``
-  of the output. ``--metrics`` names others; it is needed when the bundle is
-  no longer at the path that ``provenance.json`` records.
+  ``evaluation.metrics``). ``--metrics`` names others.
+- soma reads the bundle's unit and metrics from the bundle itself, which it
+  finds through the ``provenance.json`` of the output. The bundle must still be
+  at the path that ``provenance.json`` records.
 - ``--splits``, ``--split``, ``--fold`` and ``--subgroups`` work as for a
   predictions parquet (see :doc:`cli`).
+- A patient-level bundle is scored with one target per patient. Pass the same
+  cohort CSV as to ``soma predict``: soma merges each patient's slides, which
+  must agree on their targets, and the splits with them.
 - A target without a prediction follows ``--unpredicted``. ``error`` (default)
   refuses to score, and names each such sample with the reason that
   ``not_predicted.parquet`` gives. ``exclude`` scores the predicted samples
@@ -338,3 +342,5 @@ the predictions and the cohort's targets to :func:`soma.evaluate`:
 
    cohort = soma.Cohort.from_csv("dataset.csv", "splits.csv", targets=["label"])
    evaluation = soma.evaluate(predictions["fold_0"], cohort.targets("test", fold=0), unpredicted="exclude")
+
+For a patient-level bundle, score against ``cohort.collapse("patient_id").targets(...)``.

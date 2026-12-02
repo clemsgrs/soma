@@ -832,6 +832,77 @@ def test_evaluate_reads_the_current_bundle_directory_as_points(tmp_path: Path, m
     assert "the points in . are scored without their slides" in capsys.readouterr().err
 
 
+def _patient_level_prediction(tmp_path: Path, *, splits: bool) -> tuple[Path, list[str]]:
+    """A patient-level bundle predicted over a cohort of five slides and four patients,
+    with patient p0 on two slides; ``tmp_path`` holds ``dataset.csv`` and ``splits.csv``
+    (s4 in train, the others in test). With ``splits``, the test split is predicted, else
+    every row. Returns the bundle's directory of the output and the evaluate arguments
+    after it."""
+    import torch
+
+    import soma
+    from soma.data import from_arrays
+    from soma.learn import FitResult, MILLearner
+    from soma.learn.bundle import record_leaf
+    from soma.pipeline.build import build_set_model
+
+    sample_ids = ["s0", "s1", "s2", "s3", "s4"]
+    records = tmp_path / "dataset.csv"
+    pd.DataFrame(
+        {"sample_id": sample_ids, "patient_id": ["p0", "p0", "p1", "p2", "p3"], "label": [1, 1, 0, 1, 0]}
+    ).to_csv(records, index=False)
+    splits_csv = tmp_path / "splits.csv"
+    pd.DataFrame({"sample_id": sample_ids, "split": ["test"] * 4 + ["train"]}).to_csv(splits_csv, index=False)
+    torch.manual_seed(0)
+    model = build_set_model(
+        kind="embedding", feature_dim=3, head={"name": "binary_classification", "params": {"num_classes": 2}}
+    )
+    fit = FitResult(record_leaf(MILLearner(model), "mil", {}), pd.DataFrame(), 0, ("loss", 0.0), None, 0)
+    preprocessing = {"shape": "set", "unit": "patient", "task_family": "classification", "feature_dim": 3}
+    bundle = soma.save(fit, tmp_path / "run" / "bundle", preprocessing=preprocessing)
+    soma.predict_cohort(
+        output_dir=tmp_path / "out",
+        bundles=bundle,
+        records=records,
+        splits=splits_csv if splits else None,
+        source=from_arrays({patient: torch.randn(3) for patient in ("p0", "p1", "p2", "p3")}),
+        devices=["cpu"],
+    )
+    split_args = ["--splits", str(splits_csv)] if splits else []
+    return tmp_path / "out" / "run", ["--cohort", str(records), *split_args]
+
+
+@pytest.mark.parametrize(("splits", "patients"), [(True, 3), (False, 4)], ids=["splits", "unsplit"])
+def test_evaluate_scores_a_patient_level_bundle_against_one_target_per_patient(tmp_path: Path, splits, patients):
+    """The predict cohort CSV lists slides; the bundle predicts one row per patient. Its
+    slides are collapsed to their patients, and the splits with them."""
+    from soma.cli import main
+
+    bundle_dir, args = _patient_level_prediction(tmp_path, splits=splits)
+    out = tmp_path / "evaluation.json"
+
+    main(["evaluate", str(bundle_dir), *args, "--out", str(out)])
+
+    metrics = json.loads(out.read_text())["metrics"]
+    assert (metrics["num_samples"], metrics["num_predicted"], metrics["coverage"]) == (patients, patients, 1.0)
+
+
+def test_evaluate_names_targets_the_bundle_was_not_asked_to_predict(tmp_path: Path, capsys):
+    """The test split was predicted; the train split's patient is not listed as not predicted."""
+    from soma.cli import main
+
+    bundle_dir, args = _patient_level_prediction(tmp_path, splits=True)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["evaluate", str(bundle_dir), *args, "--split", "train"])
+
+    assert exit_info.value.code == 2
+    assert (
+        "['p3'] (not among the samples this bundle was asked to predict; check --splits, --split and --fold)"
+        in capsys.readouterr().err
+    )
+
+
 # --- predict ---
 
 
