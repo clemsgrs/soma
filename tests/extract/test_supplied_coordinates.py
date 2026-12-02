@@ -339,7 +339,8 @@ def test_resume_rejects_an_artifact_changed_since_the_run_started(tmp_path: Path
 
 @pytest.mark.parametrize("encoder", ["prism", "moozy"])
 def test_supplied_coordinates_need_a_tile_encoder(tmp_path: Path, encoder: str):
-    """Supplied tiles form bags of tile features; slide and patient encoders are refused."""
+    """Supplied tiles form bags of tile features; slide and patient encoders are refused.
+    The cache is on: without it, a patient-level encoder is refused before this check."""
     import soma
     from soma.config import CacheOptions
 
@@ -349,6 +350,6 @@ def test_supplied_coordinates_need_a_tile_encoder(tmp_path: Path, encoder: str):
             ImageManifest.from_csv(_manifest(tmp_path, {"a": path})),
             encoder=encoder,
             extraction=_preprocessing(),
-            cache=CacheOptions(enabled=False),
+            cache=CacheOptions(root_dir=tmp_path / "cache"),
             output_dir=tmp_path / "output",
         )
