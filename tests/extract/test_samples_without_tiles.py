@@ -58,13 +58,16 @@ def _manifest(slides: pd.DataFrame, sample_ids, *, empty) -> ImageManifest:
     return ImageManifest.from_frame(rows.drop(columns=["full_mask", "empty_mask"]))
 
 
-def _extract(images: ImageManifest, root: Path, *, encoder: str = "fake", cache: bool = True):
+def _extract(images: ImageManifest, root: Path, *, encoder: str = "fake", cache: bool = True, **fields):
     """``soma.extract`` of ``images`` into ``root / "out"`` on the CPU, each slide tiled
-    with its tissue mask in 32 px tiles at 0.5 µm/px."""
+    with its tissue mask in 32 px tiles at 0.5 µm/px; ``fields`` are further extraction
+    settings."""
     return soma.extract(
         images,
         encoder=encoder,
-        extraction=extraction(0.5, 32, method="precomputed_mask", masks=tissue_masks(0.5), tiling_fields=TIFFFILE),
+        extraction=extraction(
+            0.5, 32, method="precomputed_mask", masks=tissue_masks(0.5), tiling_fields=TIFFFILE, **fields
+        ),
         execution=ExecutionOptions(
             num_gpus=1, num_workers_per_gpu=0, num_preprocessing_workers=0, precision="fp32", batch_size=256
         ),
@@ -91,6 +94,24 @@ def test_a_cohort_no_slide_of_which_has_tiles_extracts_to_a_source_with_no_sampl
     assert provenance["kind"] == kind
     with pytest.raises(ValueError, match=r"No sample of this source has features.*\['slide00', 'slide01'\] \(no tiles\)"):
         source.feature_dim
+
+
+@pytest.mark.parametrize(
+    "regions",
+    [{"region_tile_multiple": 2}, {"requested_region_size_px": 64}],
+    ids=["region_tile_multiple", "requested_region_size_px"],
+)
+@pytest.mark.parametrize("empty", [(), SLIDES], ids=["slides with tiles", "no slide with tiles"])
+def test_a_hierarchical_extraction_records_its_kind_whichever_field_sets_its_regions(
+    tmp_path, slides, regions, empty
+):
+    """32 px tiles in 64 px regions: either field alone makes the extraction hierarchical."""
+    source = _extract(_manifest(slides, SLIDES, empty=empty), tmp_path, **regions)
+
+    assert _provenance(tmp_path)["kind"] == "hierarchical"
+    assert sorted(source.empty_feature_samples) == sorted(empty)
+    if not empty:
+        assert source.rank == 3
 
 
 @pytest.mark.parametrize(("encoder", "shape"), [("fake", (144, 3)), ("fake-slide", (3,))])

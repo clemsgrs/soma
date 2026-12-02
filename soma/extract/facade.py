@@ -332,8 +332,10 @@ class _Extraction:
             require_coverage(store, [sample_id for sample_id in ids if sample_id not in empty])
         finally:
             _release_parent_cuda_state()
-        # From the extraction, not from a payload: a cohort without tiles has none.
-        if self._preprocessing.region_tile_multiple is not None:
+        # From the extraction, not from a payload: a cohort without tiles has none. Either
+        # region field makes it hierarchical: the extractor completes the other one.
+        preprocessing = self._preprocessing
+        if preprocessing.region_tile_multiple is not None or preprocessing.requested_region_size_px is not None:
             kind = "hierarchical"
         else:
             kind = "pooled_bag" if level == "tile" else "pooled_slide"

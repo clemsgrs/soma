@@ -976,13 +976,15 @@ def _set_fold_records(inputs: RunInputs, fold: int, fold_split: FoldSplit, *, lo
 
 def check_has_features(source) -> None:
     """Refuse a set-shape run whose source serves no sample: no fold has anything to train
-    on. Each sample the feature manifest lists is named with why it has no features. This
-    comes before ``evaluation.unpredicted``, which no policy could satisfy then."""
+    on. Each sample the feature manifest lists is named with why it has no features (a
+    sample listed ``success`` has no payload on disk). This comes before
+    ``evaluation.unpredicted``, which no policy could satisfy then."""
     if source.sample_ids:
         return
     by_reason: dict[str, list[str]] = {}
     for sample_id, status in (_feature_statuses(source) or {}).items():
-        by_reason.setdefault(_not_predicted_reason(status), []).append(sample_id)
+        reason = "no payload" if status == "success" else _not_predicted_reason(status)
+        by_reason.setdefault(reason, []).append(sample_id)
     listed = "; ".join(f"{sorted(ids)} ({reason})" for reason, ids in by_reason.items())
     advice = (
         " A slide has no tiles when tiling finds no tissue in it: check its image, its tissue "

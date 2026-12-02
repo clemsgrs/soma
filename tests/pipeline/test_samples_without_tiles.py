@@ -10,7 +10,9 @@ import torch
 from slide2vec import ExecutionOptions
 
 from soma.config import CacheOptions, FeaturesConfig
+from soma.data import CachedSetSource
 from soma.pipeline import Pipeline
+from soma.pipeline.build import check_has_features
 from tests.experiment_configs import experiment
 from tests.extraction_configs import extraction, tissue_masks
 from tests.whole_slides import SPACING_UM, TIFFFILE, TILE, blocky, write_mask, write_records, write_slide
@@ -65,3 +67,23 @@ def test_a_run_over_a_cohort_no_slide_of_which_has_tiles_is_refused_before_any_f
     with pytest.raises(ValueError, match=refusal):
         Pipeline(config).run()
     assert not list((tmp_path / "runs").rglob("bundle"))
+
+
+def test_a_source_whose_listed_samples_have_no_payload_is_refused_naming_the_missing_payloads(tmp_path: Path):
+    """The feature manifest lists two samples ``success`` and one ``empty``, but no payload
+    is on disk: the refusal says so, as the source's own error does."""
+    write_records(
+        tmp_path / "process_list.csv",
+        [
+            {"sample_id": "s0", "feature_status": "success"},
+            {"sample_id": "s1", "feature_status": "success"},
+            {"sample_id": "s2", "feature_status": "empty"},
+        ],
+    )
+    source = CachedSetSource(tmp_path)
+
+    listing = r"\['s0', 's1'\] \(no payload\); \['s2'\] \(no tiles\)"
+    with pytest.raises(ValueError, match=rf"nothing to train on: {listing}\. A slide has no tiles"):
+        check_has_features(source)
+    with pytest.raises(ValueError, match=listing):
+        source.feature_dim
