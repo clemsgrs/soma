@@ -1352,18 +1352,62 @@ def source_identity(source: object) -> dict[str, Any]:
     """
     cls = type(source)
     identity: dict[str, Any] = {"type": f"{cls.__module__}.{cls.__qualname__}"}
-    feature_dir = getattr(source, "feature_dir", None)
-    if feature_dir is None:
-        return identity
-    entry = _feature_cache_entry(Path(feature_dir), getattr(source, "feature_manifest_path", None))
-    if entry is not None:
-        record = json.loads((entry / "cache_metadata.json").read_text(encoding="utf-8"))
+    record = feature_cache_record(source)
+    if record is not None:
         identity.update({key: record[key] for key in FEATURE_SOURCE_KEYS if key in record})
     return identity
 
 
+def feature_cache_record(source: object) -> dict[str, Any] | None:
+    """The record (``cache_metadata.json``) of the feature cache entry ``source`` reads, as
+    :func:`source_identity` finds it; ``None`` for a source that reads no soma feature cache."""
+    feature_dir = getattr(source, "feature_dir", None)
+    if feature_dir is None:
+        return None
+    entry = _feature_cache_entry(Path(feature_dir), getattr(source, "feature_manifest_path", None))
+    if entry is None:
+        return None
+    return json.loads((entry / "cache_metadata.json").read_text(encoding="utf-8"))
+
+
 #: What :func:`source_identity` copies from a feature cache entry's ``cache_metadata.json``.
 FEATURE_SOURCE_KEYS = ("cache_key", "artifact_kind", "encoder_name", "feature_type", "dtype", "feature_identity")
+
+
+def records_features(identity: Mapping[str, Any] | None) -> bool:
+    """Whether a :func:`source_identity` identifies the features, not only the source's
+    type: it holds a field of a feature cache's record."""
+    return isinstance(identity, Mapping) and any(key in identity for key in FEATURE_SOURCE_KEYS)
+
+
+def feature_source_differences(recorded: Mapping[str, Any], current: Mapping[str, Any]) -> list[tuple[str, Any, Any]]:
+    """``(field, recorded, current)`` for each field where the features of a source
+    (:func:`source_identity`) differ from recorded ones: each field of
+    :data:`FEATURE_SOURCE_KEYS` that ``recorded`` holds, and the slide2vec feature identity
+    leaf by leaf (``feature_identity.<field>``). The slide2vec version that last verified
+    the identity is not compared: the cache updates it when a newer slide2vec extracts the
+    same features. A field an older record does not hold is not compared."""
+    from soma.extract.cache.feature_identity import identity_differences
+
+    found: list[tuple[str, Any, Any]] = []
+    for key in FEATURE_SOURCE_KEYS:
+        if key not in recorded:
+            continue
+        if key == "feature_identity":
+            old, new = (_verified_identity(side.get(key)) for side in (recorded, current))
+            if old is None:
+                continue
+            found += [(key, old, new)] if new is None else identity_differences(old, new)
+        elif recorded[key] != current.get(key):
+            found.append((key, recorded[key], current.get(key)))
+    return found
+
+
+def _verified_identity(block: Any) -> dict[str, Any] | None:
+    """The identity a feature identity block records (``{slide2vec_version, identity}``),
+    or ``None`` while it is pending or absent."""
+    identity = block.get("identity") if isinstance(block, Mapping) else None
+    return identity if isinstance(identity, dict) else None
 
 
 def _feature_cache_entry(feature_dir: Path, manifest: str | Path | None) -> Path | None:

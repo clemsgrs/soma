@@ -396,6 +396,41 @@ def build_hierarchical_cache_key(
     return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()[:16]
 
 
+def cache_key_at_dtype(record: dict[str, Any], dtype: str) -> str | None:
+    """The key of a pooled feature cache had its features been stored as ``dtype``.
+
+    ``record`` is the cache's ``cache_metadata.json``. It holds every part of the payload
+    the key hashes, so the payload is rebuilt from it with ``dtype`` in place of the
+    cache's own. ``None`` when the record does not rebuild its own key: a dense cache, a
+    kind this function does not know, or a record written with another layout.
+    """
+
+    def key(stored: Any) -> str | None:
+        kind = record.get("artifact_kind")
+        payload = {
+            "schema_version": record.get("schema_version"),
+            "artifact_kind": kind,
+            "execution": record.get("execution"),
+            "dtype": str(stored),
+        }
+        if kind == "tile":
+            payload.update(tile_encoder_name=record.get("encoder_name"), feature_type=record.get("feature_type"))
+            if "preprocessing" in record:
+                payload["preprocessing"] = record["preprocessing"]
+        elif kind == "hierarchical":
+            payload.update(tile_encoder_name=record.get("encoder_name"), preprocessing=record.get("preprocessing"))
+        elif kind in ("slide", "patient"):
+            payload[f"{kind}_encoder_name"] = record.get("encoder_name")
+            payload["tile_dependency_signature"] = record.get("tile_dependency_signature")
+        else:
+            return None
+        return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()[:16]
+
+    if record.get("cache_key") is None or key(record.get("dtype")) != record["cache_key"]:
+        return None
+    return key(dtype)
+
+
 _FP16_ALIASES = {"fp16", "float16", "half", "16"}
 _FP32_ALIASES = {"fp32", "float32", "32"}
 

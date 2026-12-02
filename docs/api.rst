@@ -443,6 +443,11 @@ cross-validated run.
   as the test samples it held out.
 - A relaunch skips the bundles that are done. So you can run an interrupted
   call again.
+- Before a bundle predicts, the identity of the features is compared with the
+  one the bundle records, and a difference is refused.
+  ``on_dtype_mismatch="warn"`` predicts from features stored at another dtype,
+  with a warning, and ``check_features=False`` skips the check. See
+  :ref:`cohort-feature-check`.
 - The learner is rebuilt as the run built it, so a custom ``predict_step``
   runs. A learner built by hand that overrides ``predict_step``,
   ``forward_batch``, ``transfer_batch`` or ``head`` is refused, and so is a

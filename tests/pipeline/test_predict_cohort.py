@@ -9,8 +9,11 @@ refusals.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
+import re
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -116,11 +119,19 @@ def _dotted(cls: type) -> str:
 
 
 def _set_bundle(
-    path: Path, *, unit: str = "slide", feature_dim: int = D, learner=None, seed: int = 0, recipe=None
+    path: Path,
+    *,
+    unit: str = "slide",
+    feature_dim: int = D,
+    learner=None,
+    seed: int = 0,
+    recipe=None,
+    feature_source=None,
 ) -> Path:
     """A set-shape bundle with random weights: a mean-pool MIL model, or a patient- or
     tile-level embedding model, wrapped in the ``mil`` learner the pipeline builds unless
-    ``learner(model)`` builds another. ``recipe`` is the feature recipe it records, if any."""
+    ``learner(model)`` builds another. ``recipe`` is the feature recipe it records, if any,
+    and ``feature_source`` the identity of the features it was trained on, if any."""
     torch.manual_seed(seed)
     if unit in ("patient", "tile"):
         model = build_set_model(kind="embedding", feature_dim=feature_dim, head=HEAD)
@@ -132,7 +143,9 @@ def _set_bundle(
     preprocessing = {"shape": "set", "unit": unit, "task_family": "classification", "feature_dim": feature_dim}
     if recipe is not None:
         preprocessing["features"] = recipe
-    return soma.save(FitResult(built, pd.DataFrame(), 0, ("loss", 0.0), None, 0), path, preprocessing=preprocessing)
+    provenance = None if feature_source is None else {"feature_source": feature_source}
+    fit = FitResult(built, pd.DataFrame(), 0, ("loss", 0.0), None, 0)
+    return soma.save(fit, path, preprocessing=preprocessing, provenance=provenance)
 
 
 def _records(path: Path, ids, **columns) -> Path:
@@ -146,14 +159,48 @@ def _bags(ids, *, rank: int = 2, seed: int = 0):
     return from_arrays({sid: torch.randn(*shape, generator=generator) for sid in ids})
 
 
-def _cache(path: Path, key: str, ids) -> CachedSetSource:
-    """A feature cache entry of ``ids``' bags, identified by ``key`` in its own record."""
+def _cache(path: Path, key: str, ids, **record) -> CachedSetSource:
+    """A feature cache entry of ``ids``' bags, identified by ``key`` and ``record`` in its
+    own record."""
     path.mkdir(parents=True)
     generator = torch.Generator().manual_seed(0)
     for sid in ids:
         torch.save(torch.randn(3, D, generator=generator), path / f"{sid}.pt")
-    (path / "cache_metadata.json").write_text(json.dumps({"cache_key": key}))
+    (path / "cache_metadata.json").write_text(json.dumps({"cache_key": key, **record}))
     return CachedSetSource(path)
+
+
+#: What a feature cache entry records of its features, beside its key, as soma writes it:
+#: the feature identity block is the one slide2vec wrote, with the slide2vec version that
+#: last verified it.
+CACHE_RECORD = {
+    "artifact_kind": "tile",
+    "encoder_name": "fake",
+    "feature_type": "bag",
+    "dtype": "fp32",
+    "feature_identity": {
+        "slide2vec_version": "7.1.4",
+        "identity": {
+            "encoder_name": "fake",
+            "encoder_code": {"object": "soma.testing.FakeEncoder", "fingerprint": "f" * 64},
+            "precision": "fp32",
+            "feature_dtype": "fp32",
+        },
+    },
+}
+
+
+def _identity(key: str = "key-a", **changes) -> dict:
+    """The ``feature_source`` a bundle trained on :func:`_cache`'s entry records, with
+    ``changes``."""
+    return {"type": "soma.data.cached.CachedSetSource", "cache_key": key, **copy.deepcopy(CACHE_RECORD), **changes}
+
+
+def _with_identity(**changes) -> dict:
+    """:data:`CACHE_RECORD`'s feature identity block, with ``changes`` to its identity."""
+    block = copy.deepcopy(CACHE_RECORD["feature_identity"])
+    block["identity"].update(changes)
+    return block
 
 
 def _predict(tmp_path: Path, bundles, ids, source, **kwargs):
@@ -760,3 +807,166 @@ def test_a_set_shape_config_takes_the_whole_slide_settings_at_their_defaults():
     kwargs = cohort_prediction_kwargs(config)
 
     assert sorted(kwargs) == ["bundles", "extraction", "features", "output_dir", "records"]
+
+
+# --- the feature check ------------------------------------------------------------------ #
+
+
+@pytest.mark.parametrize(
+    ("recorded", "named"),
+    [
+        ({"cache_key": "key-b"}, [r"cache_key \(recorded 'key-b', current 'key-a'\)"]),
+        ({"encoder_name": "uni"}, [r"encoder_name \(recorded 'uni', current 'fake'\)"]),
+        (
+            {"feature_identity": _with_identity(encoder_code={"object": "soma.testing.FakeEncoder", "fingerprint": "e" * 64})},
+            [r"feature_identity\.encoder_code\.fingerprint \(recorded 'e{64}', current 'f{64}'\)"],
+        ),
+        (
+            {"artifact_kind": "hierarchical", "feature_type": "hierarchical"},
+            [
+                r"artifact_kind \(recorded 'hierarchical', current 'tile'\)",
+                r"feature_type \(recorded 'hierarchical', current 'bag'\)",
+            ],
+        ),
+    ],
+    ids=["cache key", "encoder", "identity block", "two fields"],
+)
+def test_features_other_than_the_bundle_s_are_refused_with_each_differing_field(tmp_path, recorded, named):
+    source = _cache(tmp_path / "cache", "key-a", ["a"], **CACHE_RECORD)
+    bundle = _set_bundle(tmp_path / "run" / "bundle", feature_source=_identity(**recorded))
+
+    with pytest.raises(ValueError, match=r"(?s)not the ones bundle\(s\) \[.*run/bundle'\] were trained on") as refused:
+        _predict(tmp_path, bundle, ["a"], source)
+    for field in named:
+        assert re.search(field, str(refused.value)), field
+    assert not (tmp_path / "out").exists()
+
+
+def test_features_verified_with_another_slide2vec_version_are_the_bundle_s(tmp_path):
+    """The cache records the slide2vec version that last verified its features: a newer
+    one that extracts the same features is not a difference."""
+    source = _cache(tmp_path / "cache", "key-a", ["a"], **CACHE_RECORD)
+    trained_on = _identity(feature_identity={**CACHE_RECORD["feature_identity"], "slide2vec_version": "7.0.0"})
+    bundle = _set_bundle(tmp_path / "run" / "bundle", feature_source=trained_on)
+
+    predicted = _predict(tmp_path, bundle, ["a"], source)
+
+    assert predicted["run"].frame.equals(_expected(bundle, source, ["a"]))
+
+
+def test_a_source_with_no_identity_is_refused_for_a_bundle_that_records_one(tmp_path):
+    """A source outside a soma feature cache records nothing to compare."""
+    bundle = _set_bundle(tmp_path / "run" / "bundle", feature_source=_identity())
+
+    refusal = (
+        r"(?s)bundle\(s\) \[.*run/bundle'\] record the identity of the features they were trained on "
+        r"\(cache_key 'key-a'\), but the source records none.*not read from a soma feature cache.*check_features=False"
+    )
+    with pytest.raises(ValueError, match=refusal):
+        _predict(tmp_path, bundle, ["a"], _bags(["a"]))
+    assert not (tmp_path / "out").exists()
+
+
+def test_bundles_that_record_no_identity_predict_with_one_warning(tmp_path):
+    """One saved by hand, one of a run handed features outside a soma cache (its source's
+    type alone): a single warning names both."""
+    source = _cache(tmp_path / "cache", "key-a", ["a"], **CACHE_RECORD)
+    bundles = [
+        _set_bundle(tmp_path / "a" / "bundle"),
+        _set_bundle(tmp_path / "b" / "bundle", seed=1, feature_source={"type": "soma.data.cached.CachedSetSource"}),
+    ]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        predicted = _predict(tmp_path, bundles, ["a"], source)
+
+    checks = [str(w.message) for w in caught if "record no identity" in str(w.message)]
+    assert len(checks) == 1
+    assert re.search(r"bundle\(s\) \[.*a/bundle', .*b/bundle'\] record no identity of the features", checks[0])
+    assert predicted["a"].frame.equals(_expected(bundles[0], source, ["a"]))
+
+
+def test_check_features_false_predicts_from_features_other_than_the_bundle_s(tmp_path):
+    source = _cache(tmp_path / "cache", "key-a", ["a"], **CACHE_RECORD)
+    bundle = _set_bundle(tmp_path / "run" / "bundle", feature_source=_identity("key-b", encoder_name="uni"))
+
+    predicted = _predict(tmp_path, bundle, ["a"], source, check_features=False)
+
+    assert predicted["run"].frame.equals(_expected(bundle, source, ["a"]))
+
+
+def test_a_prediction_config_has_no_key_to_skip_the_feature_check():
+    from soma.pipeline.cohort_prediction import cohort_prediction_kwargs
+
+    config = {"predict": {"output_dir": "out", "bundles": "runs/r", "check_features": False}, "cohort": {"records": "r.csv"}}
+
+    with pytest.raises(ValueError, match=r"predict\.check_features.*Python only.*soma\.predict_cohort\(\.\.\., check_features=False\)"):
+        cohort_prediction_kwargs(config)
+
+
+def _stored_as_fp16(tmp_path: Path, records: Path) -> dict:
+    """The identity of the features of ``records`` extracted with the masked recipe and
+    stored as fp16 (``features.cache.dtype: fp16``), under the cache root ``tmp_path / "cache"``."""
+    by_hand = save_set_bundle(tmp_path / "by_hand" / "bundle", recipe=_masked_recipe())
+    cache = {"root_dir": str(tmp_path / "cache"), "dtype": "fp16"}
+    with pytest.warns(UserWarning, match=r"record no identity"):
+        soma.predict_cohort(output_dir=tmp_path / "fp16", bundles=by_hand, records=records, features={"cache": cache})
+    return json.loads((tmp_path / "fp16" / "provenance.json").read_text())["feature_source"]
+
+
+def test_features_stored_at_another_dtype_are_refused_by_default_and_predicted_with_a_warning(tmp_path):
+    """The bundle's run stored its features as fp16; the prediction leaves features.cache.dtype
+    unset, so they are stored as fp32, the precision's dtype. The dtype is part of the cache
+    key and of slide2vec's identity block: under warn, those differences follow from it."""
+    records = _slides(tmp_path)
+    trained_on = _stored_as_fp16(tmp_path, records)
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=_masked_recipe(), provenance={"feature_source": trained_on})
+
+    with pytest.raises(ValueError) as refused:
+        _rebuild(tmp_path, bundle, records)
+    message = str(refused.value)
+    for field in (
+        r"dtype \(recorded 'fp16', current 'fp32'\)",
+        r"cache_key \(recorded '\w+', current '\w+'\)",
+        r"feature_identity\.feature_dtype \(recorded 'fp16', current 'fp32'\)",
+        r"features\.cache\.dtype: fp16",
+        r"predict\.on_dtype_mismatch: warn",
+    ):
+        assert re.search(field, message), field
+
+    with pytest.warns(UserWarning, match=r"stored as 'fp32'.*bundle\(s\) \[.*run/bundle'\] were trained on features stored as 'fp16'"):
+        predicted = _rebuild(tmp_path, bundle, records, on_dtype_mismatch="warn")
+    assert list(predicted["run"].frame["sample_id"]) == ["s0", "s1"]
+
+
+def test_a_prediction_the_feature_check_refused_is_relaunched_with_the_fix_into_its_output_dir(tmp_path):
+    """Its plan.yaml was written before the extraction, but nothing was predicted from it:
+    the fix the refusal names (features.cache.dtype) does not need another output_dir."""
+    records = _slides(tmp_path)
+    trained_on = _stored_as_fp16(tmp_path, records)
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=_masked_recipe(), provenance={"feature_source": trained_on})
+    with pytest.raises(ValueError, match=r"set features\.cache\.dtype: fp16"):
+        _rebuild(tmp_path, bundle, records)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        predicted = _rebuild(tmp_path, bundle, records, features={"cache": {"root_dir": str(tmp_path / "cache"), "dtype": "fp16"}})
+
+    assert list(predicted["run"].frame["sample_id"]) == ["s0", "s1"]
+    assert yaml.safe_load((tmp_path / "out" / "plan.yaml").read_text())["features"]["cache"]["dtype"] == "fp16"
+
+
+def test_with_on_dtype_mismatch_warn_a_cache_key_that_differs_beyond_the_dtype_is_refused(tmp_path):
+    records = _slides(tmp_path)
+    trained_on = {**_stored_as_fp16(tmp_path, records), "cache_key": "0123456789abcdef"}
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=_masked_recipe(), provenance={"feature_source": trained_on})
+
+    with pytest.raises(ValueError, match=r"cache_key \(recorded '0123456789abcdef', current '\w+'\)"):
+        _rebuild(tmp_path, bundle, records, on_dtype_mismatch="warn")
+
+
+def test_an_unknown_dtype_mismatch_policy_is_refused(tmp_path):
+    bundle = _set_bundle(tmp_path / "run" / "bundle")
+
+    with pytest.raises(ValueError, match=r"predict\.on_dtype_mismatch must be one of \['error', 'warn'\], got 'ignore'"):
+        _predict(tmp_path, bundle, ["a"], _bags(["a"]), on_dtype_mismatch="ignore")

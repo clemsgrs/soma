@@ -10,9 +10,11 @@ relaunch skips the bundles already done.
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 
 import pandas as pd
+import pytest
 import yaml
 
 import soma
@@ -151,7 +153,7 @@ def test_each_fold_bundle_predicts_its_own_held_out_samples_and_a_relaunch_resum
 
 
 def test_soma_predict_rebuilds_a_cross_validated_run_s_features_through_the_cache(
-    tmp_path, monkeypatch, encoder_name, encoded_images, opened_files, scored_models, new_artifact
+    tmp_path, monkeypatch, capsys, encoder_name, encoded_images, opened_files, scored_models, new_artifact
 ):
     """``soma predict`` on a 2-fold run directory with ``fold: bundle`` and ``subset:
     test``, and no feature source: the features are rebuilt from the bundles' recipe
@@ -166,8 +168,9 @@ def test_soma_predict_rebuilds_a_cross_validated_run_s_features_through_the_cach
     artifact.check_training_reduced_loss("run", run)
     slides = {(cohort.root / "slides" / f"{sid}.tif").resolve() for sid in cohort.sample_ids}
 
-    def predict(name: str, cache_root: Path) -> Path:
-        """``soma predict`` with a config of relative paths, run from ``tmp_path``."""
+    def predict(name: str, cache_root: Path, **sections) -> Path:
+        """``soma predict`` with a config of relative paths, run from ``tmp_path``, and
+        ``sections`` added to it."""
         config = {
             "predict": {"output_dir": name, "bundles": str(run.run_dir.relative_to(tmp_path)), "devices": ["cpu"]},
             "cohort": {
@@ -181,6 +184,7 @@ def test_soma_predict_rebuilds_a_cross_validated_run_s_features_through_the_cach
                 "cache": {"root_dir": str(cache_root.relative_to(tmp_path))},
                 "execution": {key: value for key, value in CPU_EXECUTION.items() if key != "precision"},
             },
+            **sections,
         }
         (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
         soma_main(["predict", f"{name}.yaml"])
@@ -220,6 +224,32 @@ def test_soma_predict_rebuilds_a_cross_validated_run_s_features_through_the_cach
     artifact.check_equal("plan/paths_absolute", all(Path(path).is_absolute() for path in paths), True)
     artifact.check_equal("plan/cache_root_is_the_run_s", plan["features"]["cache"]["root_dir"] == str(tmp_path / "cache"), True)
 
+    # soma evaluate on each bundle directory, with the fold's split: the run's own test
+    # metrics for that fold, with the metrics the bundle records (auroc) by default.
+    manifest = str(cohort.manifest("binary_classification").relative_to(tmp_path))
+    evaluate = ["evaluate", "--cohort", manifest, "--splits", str(splits_csv.relative_to(tmp_path))]
+    for fold, name in enumerate(("fold_0", "fold_1")):
+        soma_main([*evaluate, f"predicted/{name}", "--fold", str(fold), "--out", f"{name}.json"])
+        run_test = json.loads((run.run_dir / name / "metrics.json").read_text())["test"]
+        scored = json.loads((tmp_path / f"{name}.json").read_text())["metrics"]
+        artifact.check_equal(f"evaluate/{name}/run_test_metrics", scored, run_test)
+    soma_main([*evaluate, "predicted/fold_1", "--fold", "1", "--metrics", "balanced_accuracy", "--out", "chosen.json"])
+    artifact.check_equal(
+        "evaluate/metrics_override",
+        sorted(json.loads((tmp_path / "chosen.json").read_text())["metrics"]),
+        ["balanced_accuracy", "coverage", "num_predicted", "num_samples"],
+    )
+    # One bundle per call: the output directory itself is refused, and its bundles named.
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as refused:
+        soma_main([*evaluate, "predicted"])
+    artifact.check_equal("evaluate/output_dir/exit_code", refused.value.code, 2)
+    artifact.check_equal(
+        "evaluate/output_dir/names_the_bundles",
+        "score one bundle per call" in capsys.readouterr().err,
+        True,
+    )
+
     # The plan replays a finished prediction without work: no slide read, no tile encoded,
     # no model pass, and no prediction file written.
     files = {name: output_dir / name / "predictions.parquet" for name in ("fold_0", "fold_1")}
@@ -251,18 +281,29 @@ def test_soma_predict_rebuilds_a_cross_validated_run_s_features_through_the_cach
             sha256(fresh / name / "predictions.parquet"),
             sha256(run.run_dir / name / "predictions_test.parquet"),
         )
+
+    # Another slide reader than the run's: the reader is part of the cache key, so the
+    # features extracted with it are not the ones the bundles record, and the feature
+    # check refuses them before any bundle predicts.
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as refused:
+        predict("reader", tmp_path / "cache", extraction={"tiling": {"backend": "tifffile"}})
+    error = capsys.readouterr().err
+    artifact.check_equal("other_reader/exit_code", refused.value.code, 2)
+    artifact.check_equal("other_reader/names_the_cache_key", "differ in cache_key (recorded" in error, True)
+    artifact.check_equal(
+        "other_reader/names_the_readers", "read with 'tifffile' and the bundles' with 'openslide'" in error, True
+    )
+    artifact.check_equal(
+        "other_reader/nothing_predicted", sorted(p.name for p in (tmp_path / "reader").glob("*/predictions.parquet")), []
+    )
     artifact.assert_passed()
 
 
-def test_a_cohort_without_splits_or_targets_is_predicted_and_samples_without_features_are_listed(
-    tmp_path, new_artifact
-):
-    """A run over a pooled cache, then a new cohort of sample ids alone (no split, no
-    target) predicted with the run's bundle and cache: the samples with features get a row
-    each, in the cohort's order, with the run's own test values. The others have no row
-    and are listed with their reason: ``no tiles`` and ``feature status 'error'`` as the run
-    lists them, and ``not in the source`` for a sample the cache does not know."""
-    artifact = new_artifact("predict_cohort_unsplit_cohort")
+def _run_over_cached_bags(tmp_path: Path):
+    """An ABMIL run handed a pooled cache of 17 bags (``--feature-dir``) under
+    ``evaluation.unpredicted: exclude``: test sample s15 has no tiles and s16 the feature
+    status ``error``. Returns the dataset and splits CSVs, the feature directory and the run."""
     dataset_csv, splits_csv, feature_dir = write_cached_bags(
         tmp_path / "data", n=17, tileless=("s15",), statuses={"s16": "error"}
     )
@@ -280,6 +321,19 @@ def test_a_cohort_without_splits_or_targets_is_predicted_and_samples_without_fea
         "evaluation": {"metrics": ["auroc"], "unpredicted": "exclude"},
     }
     run = run_soma(config, tmp_path / "config.yaml", "--feature-dir", str(feature_dir))
+    return dataset_csv, splits_csv, feature_dir, run
+
+
+def test_a_cohort_without_splits_or_targets_is_predicted_and_samples_without_features_are_listed(
+    tmp_path, new_artifact
+):
+    """A run over a pooled cache, then a new cohort of sample ids alone (no split, no
+    target) predicted with the run's bundle and cache: the samples with features get a row
+    each, in the cohort's order, with the run's own test values. The others have no row
+    and are listed with their reason: ``no tiles`` and ``feature status 'error'`` as the run
+    lists them, and ``not in the source`` for a sample the cache does not know."""
+    artifact = new_artifact("predict_cohort_unsplit_cohort")
+    dataset_csv, splits_csv, feature_dir, run = _run_over_cached_bags(tmp_path)
     artifact.record_run("run", run)
     artifact.check_training_reduced_loss("run", run)
 
@@ -319,4 +373,63 @@ def test_a_cohort_without_splits_or_targets_is_predicted_and_samples_without_fea
     artifact.check_equal(
         "plan/cohort", [plan["cohort"][key] for key in ("splits", "subset", "fold")], [None, None, None]
     )
+    artifact.assert_passed()
+
+
+def test_soma_evaluate_follows_the_unpredicted_policy_on_a_bundle_directory(tmp_path, capsys, new_artifact):
+    """The run's test split predicted with its bundle and its pooled cache: s13 and s14 are
+    predicted with the bytes of the run's own test predictions, and s15 (no tiles) and s16
+    (feature status ``error``) are listed as not predicted. The run was handed its features
+    outside a soma cache, so its bundle records no identity of them: one warning says the
+    features cannot be checked. ``soma evaluate`` on the bundle directory refuses by default
+    and names both samples with their reasons; with ``--unpredicted exclude`` it gives the
+    run's own test metrics, a coverage of 0.5 included."""
+    artifact = new_artifact("predict_cohort_evaluate_unpredicted")
+    dataset_csv, splits_csv, feature_dir, run = _run_over_cached_bags(tmp_path)
+    artifact.record_run("run", run)
+    artifact.check_training_reduced_loss("run", run)
+
+    output_dir = tmp_path / "predicted"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        predicted = soma.predict_cohort(
+            output_dir=output_dir,
+            bundles=run.run_dir,
+            records=dataset_csv,
+            splits=splits_csv,
+            subset="test",
+            source=CachedSetSource(feature_dir),
+        )
+    unchecked = [str(w.message) for w in caught if "record no identity of the features" in str(w.message)]
+    artifact.check_equal("feature_check/one_warning", len(unchecked), 1)
+    (name,) = predicted
+    bundle_dir = output_dir / name
+    artifact.check_equal(
+        "predictions/same_bytes_as_run_test",
+        sha256(bundle_dir / "predictions.parquet"),
+        sha256(run.run_dir / "predictions_test.parquet"),
+    )
+    artifact.check_equal(
+        "not_predicted",
+        _not_predicted(bundle_dir / "not_predicted.parquet"),
+        [{"sample_id": "s15", "reason": "no tiles"}, {"sample_id": "s16", "reason": "feature status 'error'"}],
+    )
+
+    evaluate = ["evaluate", str(bundle_dir), "--cohort", str(dataset_csv), "--splits", str(splits_csv)]
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as refused:
+        soma_main(evaluate)
+    error = capsys.readouterr().err
+    artifact.check_equal("error/exit_code", refused.value.code, 2)
+    artifact.check_equal(
+        "error/names_the_samples_and_reasons",
+        "2 target(s) have no prediction" in error and "['s15'] (no tiles), ['s16'] (feature status 'error')" in error,
+        True,
+    )
+    artifact.check_equal("error/ways_forward", "--unpredicted exclude" in error, True)
+    soma_main([*evaluate, "--unpredicted", "exclude", "--out", str(tmp_path / "evaluation.json")])
+    run_test = json.loads((run.run_dir / "metrics.json").read_text())["test"]
+    scored = json.loads((tmp_path / "evaluation.json").read_text())["metrics"]
+    artifact.check_equal("exclude/run_test_metrics", scored, run_test)
+    artifact.check_equal("exclude/coverage", scored["coverage"], 0.5)
     artifact.assert_passed()

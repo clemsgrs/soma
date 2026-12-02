@@ -48,6 +48,7 @@ foundation-model encoding uses `slide2vec <https://github.com/clemsgrs/slide2vec
    training
    evaluation
    whole-slide-inference
+   cohort-prediction
    extending
    benchmarking
    reference
