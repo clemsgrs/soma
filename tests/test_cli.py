@@ -832,6 +832,94 @@ def test_evaluate_reads_the_current_bundle_directory_as_points(tmp_path: Path, m
     assert "the points in . are scored without their slides" in capsys.readouterr().err
 
 
+# --- predict ---
+
+
+def _predict_config(tmp_path: Path, bundles, **predict) -> Path:
+    """A ``soma predict`` config over ``bundles`` and a one-slide cohort."""
+    from tests.whole_slides import write_records
+
+    records = write_records(tmp_path / "records.csv", [{"sample_id": "s0", "image_path": str(tmp_path / "s0.tif")}])
+    config = {
+        "predict": {"output_dir": str(tmp_path / "out"), "bundles": [str(path) for path in bundles], **predict},
+        "cohort": {"records": records},
+    }
+    path = tmp_path / "predict.yaml"
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+    return path
+
+
+def _refused_predict(config: Path, capsys) -> str:
+    """``soma predict CONFIG``'s exit code is 2; returns its error."""
+    from soma.cli import main
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["predict", str(config)])
+    assert exit_info.value.code == 2
+    return capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "refusal"),
+    [
+        ("ensemble", True, "predict.ensemble: true is refused for set-shape bundles"),
+        ("stitch", "average", "predict.stitch combines the tiles of a whole-slide label map"),
+        ("restrict_to_mask", True, "predict.restrict_to_mask applies to the label maps of segmentation bundles"),
+        ("split", "tiles", "predict.split deals the tiles of one slide across devices"),
+    ],
+)
+def test_predict_refuses_whole_slide_settings_for_set_shape_bundles(tmp_path: Path, capsys, key, value, refusal):
+    from tests.whole_slides import feature_recipe, save_set_bundle
+
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=feature_recipe())
+
+    error = _refused_predict(_predict_config(tmp_path, [bundle], **{key: value}), capsys)
+
+    assert refusal in error
+    assert "Remove predict." in error or "Set predict.ensemble: false" in error
+    assert not (tmp_path / "out").exists()
+
+
+def test_predict_refuses_bundles_of_both_shapes(tmp_path: Path, capsys):
+    from tests.whole_slides import feature_recipe, save_bundle, save_set_bundle
+
+    bundles = [
+        save_set_bundle(tmp_path / "mil" / "bundle", recipe=feature_recipe()),
+        save_bundle(tmp_path / "seg" / "bundle"),
+    ]
+
+    error = _refused_predict(_predict_config(tmp_path, bundles), capsys)
+
+    assert "the bundles of one prediction must be of one shape" in error
+    assert "grid: [" in error and "seg/bundle" in error and "set: [" in error and "mil/bundle" in error
+    assert "Predict each shape in a call of its own" in error
+    assert not (tmp_path / "out").exists()
+
+
+def test_predict_refuses_a_features_section_for_grid_bundles(tmp_path: Path, capsys):
+    from tests.whole_slides import save_bundle
+
+    config = _predict_config(tmp_path, [save_bundle(tmp_path / "seg" / "bundle")])
+    payload = yaml.safe_load(config.read_text())
+    config.write_text(yaml.safe_dump({**payload, "features": {"cache": {"root_dir": "cache"}}}))
+
+    error = _refused_predict(config, capsys)
+
+    assert "segmentation or detection bundles has no features section" in error
+    assert "Remove the features section" in error
+    assert not (tmp_path / "out").exists()
+
+
+def test_predict_refuses_a_set_shape_bundle_without_a_feature_recipe(tmp_path: Path, capsys):
+    """The CLI has no source: a bundle without a recipe predicts from Python only."""
+    from tests.whole_slides import save_set_bundle
+
+    error = _refused_predict(_predict_config(tmp_path, [save_set_bundle(tmp_path / "run" / "bundle")]), capsys)
+
+    assert "record no feature recipe" in error
+    assert "soma.predict_cohort(..., source=...)" in error
+
+
 # --- Help / no-args ---
 
 

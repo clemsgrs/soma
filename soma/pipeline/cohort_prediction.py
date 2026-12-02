@@ -14,28 +14,41 @@ vectors, bags of tiles or patients. It takes one keyword per key of a prediction
       splits: splits.csv             # optional
       subset: test
       fold: bundle                   # or a fold number
+    features:                        # the features.cache and features.execution schemas
+      cache: {root_dir: cache/}
+      execution: {batch_size: 256, num_workers_per_gpu: 8}
+    extraction:                      # tiling.backend only: the slide reader
+      tiling: {backend: openslide}
 
-and the features in ``source=``, a set source over the cohort's samples. It writes::
+The features are rebuilt from the feature recipe the bundles record (encoder, extraction,
+spacing policy and precision) through soma's feature cache, as a run extracts them, or
+come from ``source=``, a set source over the cohort's samples (Python only). It writes::
 
     <output_dir>/
       plan.yaml                 # the resolved call, written first
       provenance.json           # versions, bundle identities and the source's identity
+      extraction/               # the extraction's record (tiling, features manifest)
       <bundle>/
         predictions.parquet     # one row per predicted sample, the format a run writes
         not_predicted.parquet   # sample_id and reason; written even when empty
 
-A bundle is done when its ``predictions.parquet`` exists. It is written atomically, after
-``not_predicted.parquet``, so a relaunch skips the bundles already done and predicts the
-others. A relaunch may change ``devices``, ``num_workers`` and ``batch_size``; any other
-change is refused.
+``plan.yaml`` spells out the recipe read from the bundles (``features`` and
+``extraction``), every path absolute; ``soma predict <output_dir>/plan.yaml`` replays or
+resumes it. A bundle is done when its ``predictions.parquet`` exists. It is written
+atomically, after ``not_predicted.parquet``, so a relaunch skips the bundles already done
+and predicts the others; the extraction resumes through the cache. A relaunch may change
+``devices``, ``num_workers``, ``batch_size`` and ``features.execution`` but its
+precision; any other change is refused.
 """
 
 from __future__ import annotations
 
+import copy
 import importlib
 import json
 import logging
 import os
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -44,8 +57,10 @@ import yaml
 
 from soma._internal.atomic_io import atomic_write_text
 from soma._internal.main_module import launch_name
+from soma.config import plain
 from soma.pipeline.slide_prediction import (
     BUNDLE_FOLD,
+    COHORT_KEYS,
     PLAN_FILENAME,
     PROVENANCE_FILENAME,
     _absolute,
@@ -61,19 +76,32 @@ from soma.pipeline.slide_prediction import (
 )
 
 if TYPE_CHECKING:
+    from soma.data import ImageManifest
     from soma.evaluation import Predictions
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["predict_cohort"]
+__all__ = ["cohort_prediction_kwargs", "predict_cohort"]
 
 PREDICTIONS_FILENAME = "predictions.parquet"
 NOT_PREDICTED_FILENAME = "not_predicted.parquet"
+#: Where the extraction of a rebuilt source writes its record, under ``output_dir``.
+EXTRACTION_DIRNAME = "extraction"
 #: Why a sample has no prediction when the source does not serve it and has no feature
 #: manifest row that says why.
 NOT_IN_SOURCE = "not in the source"
 #: Plan keys a relaunch may change. The bundles already done keep their predictions.
 RELAUNCH_KEYS = ("devices", "num_workers", "batch_size")
+#: The ``predict`` keys of a set-shape prediction config.
+PREDICT_KEYS = ("output_dir", "bundles", "batch_size", "num_workers", "devices")
+#: The ``predict`` keys of whole-slide prediction, each with its default: a set-shape
+#: config may hold them at their default only, and each other value is refused.
+WHOLE_SLIDE_KEYS = {"ensemble": False, "stitch": "pick_one", "restrict_to_mask": False, "split": "slides"}
+#: The ``features`` keys a prediction sets. The bundles decide the others.
+FEATURES_KEYS = ("cache", "execution")
+#: The keys of the bundles' feature recipe that ``features`` may repeat, at the bundles'
+#: values only: ``plan.yaml`` spells them out, and replays.
+RECIPE_KEYS = ("encoder", "spacing_policy", "supplied_coordinates")
 #: The unit of a bundle that predicts one row per patient.
 PATIENT_UNIT = "patient"
 #: The learner members a prediction runs through: ``soma.predict`` calls ``transfer_batch``
@@ -87,21 +115,30 @@ def predict_cohort(
     output_dir: str | Path,
     bundles: str | Path | Sequence[str | Path],
     records: str | Path,
-    source: Any,
+    source: Any = None,
     splits: str | Path | None = None,
     subset: str | None = None,
     fold: int | str | None = None,
     batch_size: int = 1,
     num_workers: int = 0,
     devices: Sequence[str | int] | None = None,
+    features: Mapping[str, Any] | None = None,
+    extraction: Mapping[str, Any] | None = None,
 ) -> dict[str, Predictions]:
     """Predict a cohort with set-shape bundles, one predictions parquet per bundle.
 
     Use it for the bundles a run trains on vectors, bags of tiles or patients. For a
     segmentation or detection bundle, use :func:`soma.predict_slides`.
 
-    The features come from ``source``: a set source that serves the cohort's samples,
-    extracted as the bundles' were. The model pass runs on one device.
+    Without ``source``, the features are rebuilt as the bundles' were: each bundle records
+    the feature recipe of its run (encoder, extraction, spacing policy and precision), and
+    :func:`soma.extract` extracts the samples to predict with it, through soma's feature
+    cache. All bundles must record the same recipe. With the cache root of the run, the
+    features it extracted are reused, and nothing is extracted again. ``features`` sets
+    the cache and the execution of the extraction, ``extraction`` the slide reader. A
+    bundle that records no recipe (its run was handed its features, it was saved with
+    :func:`soma.save`, or an older soma wrote it) is refused: give its features as
+    ``source``. The model pass runs on one device.
 
     Args:
         output_dir: Where to write the predictions. It is created if needed.
@@ -109,9 +146,15 @@ def predict_cohort(
             ``fold_<k>/bundle/`` in fold order. Every bundle must be set-shape. All must
             have one unit (such as slide or patient) and one feature dimension.
         records: A CSV with a ``sample_id`` column. No target column is read. A
-            patient-level bundle also needs ``patient_id``.
-        source: The features of the samples, such as
-            ``soma.data.CachedSetSource("runs/.../features")``.
+            patient-level bundle also needs ``patient_id``. To rebuild the features, the
+            rows to predict also need ``image_path``, as in a run's records, and the other
+            columns the bundles' extraction read: ``mask_path`` when it tiled every slide
+            with its tissue mask (and, when it did not, not on every slide to predict:
+            :func:`soma.extract` would tile them with these masks), ``coordinates_path``
+            when the run was given each slide's tiles.
+        source: The features of the samples, extracted as the bundles' were, such as
+            ``soma.data.CachedSetSource("runs/.../features")``. Then ``features`` and
+            ``extraction`` are refused.
         splits: A splits CSV. Without it, every row of ``records`` is predicted.
         subset: The split to predict (``"test"`` by default). Needs ``splits``.
         fold: The fold of ``splits`` to read ``subset`` from (0 by default), or
@@ -122,6 +165,16 @@ def predict_cohort(
         num_workers: ``DataLoader`` worker processes.
         devices: One device, such as ``[0]``, ``["cuda:1"]`` or ``["cpu"]``. By default,
             the GPU when there is one, else the CPU.
+        features: The ``cache`` (:class:`~soma.config.CacheOptions`) and ``execution``
+            (``slide2vec.ExecutionOptions``) of the extraction, as in a run config's
+            ``features`` section. The cache root defaults to ``<output_dir>/cache``: set
+            it to the run's to reuse its features. ``execution.precision`` is the
+            bundles': it changes the features. Every other key is the bundles' to decide,
+            and is refused unless it holds the value they record.
+        extraction: ``{"tiling": {"backend": ...}}``: the hs2p reader of the slides, when
+            not the one the bundles were trained with (a warning says so). Every other
+            key is the bundles' to decide, and is refused unless it holds the value they
+            record.
 
     Returns:
         Each bundle's :class:`~soma.evaluation.Predictions`, by bundle name. The name is
@@ -146,14 +199,20 @@ def predict_cohort(
     ``soma.predict(learner, loader)`` instead.
 
     A relaunch into the same ``output_dir`` skips the bundles whose
-    ``predictions.parquet`` exists, and returns their predictions as written.
+    ``predictions.parquet`` exists, and returns their predictions as written. When every
+    bundle is done, nothing is extracted.
 
     Raises:
         ValueError: For a grid bundle, bundles of different units or feature
             dimensions, more than one device, a learner that cannot be rebuilt, a fold
             that does not match ``splits``, an ``output_dir`` that is a bundle directory, or
             an ``output_dir`` written with another plan, other bundles, another feature
-            source or other samples.
+            source or other samples. Without ``source``: a bundle that records no feature
+            recipe or one without its precision (an older soma wrote it), bundles that
+            record different ones, a ``features`` or ``extraction`` key the bundles decide,
+            set to another value than theirs, and records that do not give what the recipe
+            reads (``mask_path``, ``coordinates_path``) or give every slide a ``mask_path``
+            the recipe did not tile with.
     """
     plan, infos = _resolve(
         output_dir=output_dir,
@@ -165,16 +224,94 @@ def predict_cohort(
         batch_size=batch_size,
         num_workers=num_workers,
         devices=devices,
+        rebuild=source is None,
+        features=features,
+        extraction=extraction,
     )
     return _run(plan, infos, source)
+
+
+def cohort_prediction_kwargs(config: Mapping[str, Any]) -> dict[str, Any]:
+    """The :func:`predict_cohort` keywords of a parsed prediction config of set-shape
+    bundles (or of its ``plan.yaml``): its ``predict`` and ``cohort`` keys, ``features``
+    and ``extraction``. A config has no ``source``: the features are rebuilt from the
+    bundles' recipe.
+
+    The whole-slide keys of ``predict`` (``ensemble``, ``stitch``, ``restrict_to_mask``,
+    ``split``) are accepted at their default and dropped. Raises ``ValueError`` for another
+    value of one, an unknown section or key, or a missing ``predict.output_dir``,
+    ``predict.bundles`` or ``cohort.records``.
+    """
+    if not isinstance(config, Mapping):
+        raise ValueError(f"a prediction config is a mapping of sections, got {type(config).__name__}")
+    unknown = sorted(set(config) - {"predict", "cohort", "features", "extraction"})
+    if unknown:
+        raise ValueError(
+            f"a prediction config of set-shape bundles has no section(s) {unknown}; its sections are "
+            "predict, cohort, features, extraction"
+        )
+    sections = {}
+    for name in ("predict", "cohort"):
+        section = config.get(name) or {}
+        if not isinstance(section, Mapping):
+            raise ValueError(f"{name} must be a mapping, got {type(section).__name__}")
+        sections[name] = dict(section)
+    for key, default in WHOLE_SLIDE_KEYS.items():
+        if key in sections["predict"] and sections["predict"].pop(key) != default:
+            raise ValueError(_WHOLE_SLIDE_REFUSALS[key])
+    kwargs: dict[str, Any] = {}
+    for name, keys in (("predict", PREDICT_KEYS), ("cohort", COHORT_KEYS)):
+        extra = sorted(set(sections[name]) - set(keys))
+        if extra:
+            raise ValueError(f"{name} has no key(s) {extra} for set-shape bundles; its keys are {list(keys)}")
+        kwargs.update(sections[name])
+    kwargs["features"] = config.get("features")
+    kwargs["extraction"] = config.get("extraction")
+    for required, section in (("output_dir", "predict"), ("bundles", "predict"), ("records", "cohort")):
+        if kwargs.get(required) is None:
+            raise ValueError(f"{section}.{required} is required")
+    return kwargs
+
+
+#: Why each whole-slide ``predict`` key is refused, at another value than its default, for
+#: set-shape bundles.
+_WHOLE_SLIDE_REFUSALS = {
+    "ensemble": (
+        "predict.ensemble: true is refused for set-shape bundles: soma predict does not "
+        "average their predictions. Set predict.ensemble: false, and each bundle writes its "
+        "own predictions.parquet."
+    ),
+    "stitch": (
+        "predict.stitch combines the tiles of a whole-slide label map, which set-shape "
+        "bundles do not write: they predict one row per sample. Remove predict.stitch."
+    ),
+    "restrict_to_mask": (
+        "predict.restrict_to_mask applies to the label maps of segmentation bundles; "
+        "set-shape bundles predict one row per sample. Remove predict.restrict_to_mask."
+    ),
+    "split": (
+        "predict.split deals the tiles of one slide across devices, for segmentation and "
+        "detection bundles; set-shape bundles predict on one device. Remove predict.split."
+    ),
+}
 
 
 # --- the plan --------------------------------------------------------------------------- #
 
 
-def _resolve(*, output_dir, bundles, records, splits, subset, fold, batch_size, num_workers, devices):
+def _resolve(
+    *, output_dir, bundles, records, splits, subset, fold, batch_size, num_workers, devices, rebuild, features, extraction
+):
     """The plan (every value resolved, written as ``plan.yaml``) and what each bundle
-    needs to predict."""
+    needs to predict. With ``rebuild`` (no source), the plan also holds the features and
+    the extraction the samples are extracted with."""
+    if not rebuild:
+        given = [name for name, value in (("features", features), ("extraction", extraction)) if value is not None]
+        if given:
+            raise ValueError(
+                f"{' and '.join(given)} set how the features are rebuilt from the bundles' recipe, "
+                "but a source is given, which serves them ready: give one or the other."
+            )
     for name, value, minimum in (("batch_size", batch_size, 1), ("num_workers", num_workers, 0)):
         if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
             raise ValueError(f"predict.{name} must be an integer >= {minimum}, got {value!r}")
@@ -203,7 +340,174 @@ def _resolve(*, output_dir, bundles, records, splits, subset, fold, batch_size, 
         },
         "cohort": _cohort(records, splits, subset, fold, samples="samples"),
     }
+    if rebuild:
+        output = Path(plan["predict"]["output_dir"])
+        plan["features"], plan["extraction"] = _feature_plan(_recipe(infos), features, extraction, output_dir=output)
     return plan, infos
+
+
+def _recipe(infos: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The one feature recipe the bundles record."""
+    bare = [info["path"] for info in infos if info["recipe"] is None]
+    if bare:
+        raise ValueError(
+            f"bundle(s) {bare} record no feature recipe (no features in preprocessing.json): their "
+            "run was handed its features, they were saved with soma.save, or an older soma wrote "
+            "them. soma predict cannot rebuild their features. Predict them in Python with "
+            "soma.predict_cohort(..., source=...), the features extracted as theirs were."
+        )
+    older = [
+        info["path"]
+        for info in infos
+        if not isinstance(info["recipe"].get("execution"), Mapping) or "precision" not in info["recipe"]["execution"]
+    ]
+    if older:
+        raise ValueError(
+            f"bundle(s) {older} record a feature recipe without its precision "
+            "(features.execution.precision): an older soma wrote them, and the precision is part "
+            "of the feature cache key, so soma predict cannot rebuild their features. Retrain them "
+            "with this soma, or predict them in Python with soma.predict_cohort(..., source=...), "
+            "the features extracted as theirs were."
+        )
+    first = infos[0]["recipe"]
+    differing = sorted({key for info in infos[1:] for key in _differences(first, info["recipe"])})
+    if differing:
+        listing = "; ".join(info["path"] for info in infos)
+        raise ValueError(
+            "the bundles of one prediction must record one feature recipe, but theirs differ in "
+            f"{', '.join(f'features.{key}' for key in differing)} ({listing}). Predict the bundles "
+            "of each recipe in a call of their own."
+        )
+    return dict(first)
+
+
+def _feature_plan(
+    recipe: Mapping[str, Any], given: Mapping[str, Any] | None, extraction: Any, *, output_dir: Path
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The plan's ``features`` (the recipe's encoder, spacing policy, supplied coordinates
+    and precision, with the config's cache and execution) and ``extraction`` (the recipe's,
+    with the config's slide reader)."""
+    from soma.config import FeaturesConfig, hydrate
+    from soma.models.encoders import EncoderLeaf
+
+    given = copy.deepcopy(plain(given)) if given is not None else {}
+    if not isinstance(given, dict):
+        raise ValueError(f"features must be a mapping, got {type(given).__name__}")
+    unknown = sorted(set(given) - {*FEATURES_KEYS, *RECIPE_KEYS})
+    if unknown:
+        raise ValueError(
+            f"features sets {', '.join(f'features.{key}' for key in unknown)}, which the bundles decide: "
+            "the cohort's features are extracted with the recipe they record. The features section "
+            "takes cache and execution only (the slide reader is extraction.tiling.backend): remove "
+            f"{', '.join(f'features.{key}' for key in unknown)}."
+        )
+    canonical = {"encoder": lambda value: plain(EncoderLeaf.of(value))}
+    for key in RECIPE_KEYS:
+        same = canonical.get(key, lambda value: value)
+        if key in given and same(given[key]) != same(recipe.get(key)):
+            raise ValueError(
+                f"features.{key} is {given[key]!r}, but the bundles decide it: they record "
+                f"{recipe.get(key)!r}. Remove features.{key} from the config."
+            )
+    for key, example in (("cache", "{root_dir: cache/}"), ("execution", "{batch_size: 256}")):
+        if given.get(key) is not None and not isinstance(given[key], Mapping):
+            hint = " To extract without a cache, set features.cache.enabled: false." if key == "cache" else ""
+            raise ValueError(
+                f"features.{key} is {given[key]!r}, not a mapping: give its settings, such as {example}.{hint}"
+            )
+    execution = dict(given.get("execution") or {})
+    # The run's precision, None when it left it unset: then each encoder runs at its own
+    # recommendation, the tile encoder of a slide encoder included, as in the run.
+    precision = recipe["execution"]["precision"]
+    if execution.get("precision") is not None and str(execution["precision"]) != str(precision):
+        computed = (
+            f"at {precision!r}"
+            if precision is not None
+            else "at each encoder's recommended precision (their run left features.execution.precision unset)"
+        )
+        raise ValueError(
+            f"features.execution.precision is {execution['precision']!r}, but the bundles decide it: their "
+            f"features were computed {computed}, and the precision is part of the feature cache "
+            "key. Remove features.execution.precision from the config."
+        )
+    execution["precision"] = precision
+    cache = dict(given.get("cache") or {})
+    root = cache.get("root_dir")
+    cache["root_dir"] = str(output_dir / "cache" if root is None else _absolute(root))
+    hydrated = hydrate(
+        FeaturesConfig,
+        {
+            "encoder": recipe["encoder"],
+            "extraction": _extraction(recipe["extraction"], extraction),
+            "spacing_policy": recipe["spacing_policy"],
+            "execution": execution,
+            "cache": cache,
+        },
+        "features",
+    )
+    features = {
+        "encoder": plain(hydrated.encoder),
+        "spacing_policy": hydrated.spacing_policy,
+        "supplied_coordinates": bool(recipe["supplied_coordinates"]),
+        "execution": plain(hydrated.execution),
+        "cache": plain(hydrated.cache),
+    }
+    return features, plain(hydrated.extraction)
+
+
+def _extraction(recorded: Mapping[str, Any], given: Any) -> dict[str, Any]:
+    """The recipe's extraction, read with ``given``'s slide reader (``tiling.backend``)
+    when it names one. Any other key of ``given`` must hold the recipe's value."""
+    import slide2vec
+
+    from soma.config import hydrate
+
+    data = copy.deepcopy(plain(given)) if given is not None else {}
+    if not isinstance(data, dict):
+        raise ValueError(f"extraction must be a mapping, got {type(given).__name__}")
+    reader = None
+    if isinstance(data.get("tiling"), Mapping):
+        tiling = dict(data["tiling"])
+        reader = tiling.pop("backend", None)
+        # hs2p's record of the requested reader, which a saved plan.yaml holds.
+        tiling.pop("requested_backend", None)
+        if tiling:
+            data["tiling"] = tiling
+        else:
+            del data["tiling"]
+    expected = plain(hydrate(slide2vec.PreprocessingConfig, dict(recorded), "extraction"))
+    asked = plain(hydrate(slide2vec.PreprocessingConfig, _overlay(recorded, data), "extraction"))
+    differing = _differences(expected, asked)
+    if differing:
+        named = ", ".join(f"extraction.{key}" for key in differing)
+        raise ValueError(
+            f"extraction sets {named} to another value than the bundles' feature recipe: the bundles "
+            "decide how the cohort's slides are tiled. Only extraction.tiling.backend, the slide "
+            f"reader, can be set. Remove {named}."
+        )
+    tiling = expected.get("tiling")
+    if reader is None or (tiling is not None and reader == tiling["backend"]):
+        return expected
+    if tiling is None:
+        raise ValueError(
+            "extraction.tiling.backend names the reader of whole slides, but the bundles were "
+            "trained on images read whole, without tiling. Remove extraction.tiling.backend."
+        )
+    warnings.warn(
+        f"extraction.tiling.backend is {reader!r}, but the bundles' features were extracted from "
+        f"slides read with {tiling['backend']!r}. The slides are read with {reader!r}, which may "
+        "decode their pixels differently than in training.",
+        stacklevel=4,
+    )
+    tiling = {key: value for key, value in tiling.items() if key != "requested_backend"}
+    return plain(hydrate(slide2vec.PreprocessingConfig, {**expected, "tiling": {**tiling, "backend": reader}}))
+
+
+def _overlay(base: Any, top: Any) -> Any:
+    """``top`` laid over ``base``: mappings merged key by key, any other value replaced."""
+    if isinstance(base, Mapping) and isinstance(top, Mapping):
+        return {**base, **{key: _overlay(base.get(key), value) for key, value in top.items()}}
+    return top
 
 
 def _bundle_info(path: Path) -> dict[str, Any]:
@@ -229,6 +533,9 @@ def _bundle_info(path: Path) -> dict[str, Any]:
         "unit": str(preprocessing.get("unit") or "slide"),
         "feature_dim": preprocessing.get("feature_dim"),
         "learner": _learner_leaf(path, read_learner_record(path)),
+        # The run's feature recipe; None when the run was handed its features, or the
+        # bundle was saved by hand.
+        "recipe": preprocessing.get("features"),
     }
 
 
@@ -312,29 +619,38 @@ def _import_class(dotted: str) -> type:
 
 
 def _run(plan: dict[str, Any], infos: Sequence[Mapping[str, Any]], source: Any) -> dict[str, Predictions]:
+    """Predict with each bundle not done yet, from ``source`` or, when it is ``None``, from
+    the features the plan's recipe extracts (only those of the bundles not done)."""
     from soma.evaluation import Predictions
-    from soma.pipeline.layout import source_identity
 
     output_dir = Path(plan["predict"]["output_dir"])
-    targets, folds = _work(plan, unit=infos[0]["unit"])
+    unit = infos[0]["unit"]
+    targets, folds = _work(plan, unit=unit)
     _guard_not_a_bundle(output_dir)
     _guard_plan(output_dir, plan)
     identities = _identities(plan)
     if folds is not None:
         identities = [{**identity, **fold} for identity, fold in zip(identities, folds)]
     _guard_bundles(output_dir, identities)
-    feature_source = source_identity(source)
-    _guard_source(output_dir, feature_source)
     names = bundle_names([Path(path) for path in plan["predict"]["bundles"]])
     pending = [index for index, name in enumerate(names) if not (output_dir / name / PREDICTIONS_FILENAME).is_file()]
     for index, name in enumerate(names):
         if index not in pending:
             _guard_done(output_dir, name, targets[index])
-    reasons = _unserved(source, [sid for index in pending for sid in targets[index]])
-    if any(sid not in reasons for index in pending for sid in targets[index]):
-        _check_feature_dim(source, [infos[index] for index in pending])
+    wanted = list(dict.fromkeys(sid for index in pending for sid in targets[index]))
+    if source is None:
+        images = _images(plan, wanted, unit=unit) if wanted else None
+    else:
+        feature_source, reasons = _check_source(output_dir, source, wanted, [infos[index] for index in pending])
     output_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_text(output_dir / PLAN_FILENAME, yaml.safe_dump(plan, sort_keys=False))
+    if source is None and images is not None:
+        source = _extract(plan, images, unit=unit)
+        feature_source, reasons = _check_source(output_dir, source, wanted, [infos[index] for index in pending])
+    elif source is None:
+        # No sample to predict (every bundle is done): nothing is extracted, and the
+        # source is the one the bundles were predicted from.
+        feature_source, reasons = _saved_source(output_dir), {}
     _write_provenance(output_dir, identities, feature_source)
     devices = plan["predict"]["devices"]
     device = "auto" if devices is None else devices[0]
@@ -469,6 +785,10 @@ def _comparable(plan: Mapping[str, Any]) -> dict[str, Any]:
     payload = {section: dict(values or {}) for section, values in plan.items()}
     for key in RELAUNCH_KEYS:
         payload.get("predict", {}).pop(key, None)
+    execution = payload.get("features", {}).get("execution")
+    if isinstance(execution, Mapping):
+        # How the extraction runs; of its settings, only the precision changes the features.
+        payload["features"]["execution"] = {"precision": execution.get("precision")}
     return payload
 
 
@@ -486,6 +806,115 @@ def _guard_source(output_dir: Path, feature_source: Mapping[str, Any]) -> None:
             f"feature source ({saved} then, {dict(feature_source)} now). Use another "
             "predict.output_dir."
         )
+
+
+def _check_source(
+    output_dir: Path, source: Any, ids: Sequence[str], infos: Sequence[Mapping[str, Any]]
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """The identity of ``source``, once it is the one ``output_dir``'s predictions were made
+    from, and why it serves no features for each of ``ids`` it does not serve. A source
+    that serves any of ``ids`` must serve features as wide as the bundles were trained on."""
+    from soma.pipeline.layout import source_identity
+
+    feature_source = source_identity(source)
+    _guard_source(output_dir, feature_source)
+    reasons = _unserved(source, ids)
+    if any(sid not in reasons for sid in ids):
+        _check_feature_dim(source, infos)
+    return feature_source, reasons
+
+
+def _saved_source(output_dir: Path) -> dict[str, Any] | None:
+    """The feature source ``output_dir``'s ``provenance.json`` records, if any."""
+    try:
+        return json.loads((output_dir / PROVENANCE_FILENAME).read_text(encoding="utf-8"))["feature_source"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _images(plan: Mapping[str, Any], ids: Sequence[str], *, unit: str) -> ImageManifest:
+    """The rows of ``cohort.records`` the features of ``ids`` are extracted from (the
+    slides of each patient, for a patient-level bundle), once they give what the bundles'
+    recipe read: each slide's tile coordinates when the run was given them, else none, and
+    each slide's tissue mask when the run tiled with masks, else not one for every slide
+    (:func:`soma.extract` would tile them with these masks). The records may not be the ROI
+    table an annotation-sampled extraction wrote."""
+    from soma.data import ImageManifest
+    from soma.data.validation import read_manifest_csv
+    from soma.pipeline.build import check_not_roi_table
+
+    records = plan["cohort"]["records"]
+    check_not_roi_table(records)
+    frame = read_manifest_csv(records)
+    key = "patient_id" if unit == PATIENT_UNIT else "sample_id"
+    wanted = set(ids)
+    images = ImageManifest.from_frame(frame[frame[key].astype(str).isin(wanted)].reset_index(drop=True))
+    supplied = bool(plan["features"]["supplied_coordinates"])
+    if supplied and not images.supplies_coordinates:
+        raise ValueError(
+            "the bundles' features were extracted from the tiles each slide's coordinates_path "
+            f"lists (their recipe records supplied_coordinates: true), but {records} gives no "
+            "coordinates_path for the slides to predict. Add a coordinates_path column with each "
+            "slide's hs2p tiling artifact."
+        )
+    if not supplied and images.supplies_coordinates:
+        raise ValueError(
+            f"{records} gives each slide's tile coordinates (coordinates_path), but the bundles' "
+            "features were extracted from the tiles hs2p laid on each slide (their recipe records "
+            "supplied_coordinates: false). Drop the coordinates_path column to tile the slides as "
+            "the bundles' were."
+        )
+    segmentation = plan["extraction"].get("segmentation") or {}
+    if not supplied and unit != "tile" and segmentation.get("method") == "precomputed_mask":
+        bare = [entry.sample_id for entry in images if entry.mask_path is None]
+        if bare:
+            raise ValueError(
+                "the bundles' features were extracted from the tiles each slide's tissue mask "
+                "covers (their recipe records the segmentation precomputed_mask), but "
+                f"{len(bare)} slide(s) to predict have no mask_path: {bare[:20]}. Add their "
+                f"mask_path to {records}."
+            )
+    method = segmentation.get("method")
+    if (
+        not supplied
+        and unit != "tile"
+        and method != "precomputed_mask"
+        and all(entry.mask_path is not None for entry in images)
+    ):
+        # soma.extract tiles a cohort whose every slide has a mask with those masks, whatever
+        # the recipe says. The masks are not dropped here: mask_path is part of the cache keys.
+        raise ValueError(
+            "the bundles' features were extracted from the tiles of each slide's own tissue "
+            f"segmentation (their recipe records the segmentation {method!r}), but every slide to "
+            f"predict has a mask_path in {records}, and soma.extract would tile them with these "
+            "masks instead. Drop the mask_path column to tile the slides as the bundles' were, or "
+            "predict in Python with soma.predict_cohort(..., source=...), the features extracted as "
+            "theirs were."
+        )
+    return images
+
+
+def _extract(plan: Mapping[str, Any], images: ImageManifest, *, unit: str) -> Any:
+    """The features of ``images``, extracted with the plan's recipe through soma's feature
+    cache (:func:`soma.extract`)."""
+    from soma.config import FeaturesConfig, hydrate
+    from soma.extract import extract
+
+    recorded = {key: value for key, value in plan["features"].items() if key != "supplied_coordinates"}
+    features = hydrate(FeaturesConfig, {**recorded, "extraction": plan["extraction"]}, "features")
+    output_dir = Path(plan["predict"]["output_dir"]) / EXTRACTION_DIRNAME
+    logger.info("Extracting the features of %d sample(s) with the bundles' recipe into %s", len(images), output_dir)
+    return extract(
+        images,
+        encoder=features.encoder,
+        cache=features.cache,
+        # A tile-level bundle reads each row as one pre-cropped image; the others tile slides.
+        unit="tile" if unit == "tile" else "slide",
+        execution=features.execution,
+        extraction=features.extraction,
+        spacing_policy=features.spacing_policy,
+        output_dir=output_dir,
+    )
 
 
 def _guard_done(output_dir: Path, name: str, ids: Sequence[str]) -> None:
@@ -510,7 +939,7 @@ def _guard_done(output_dir: Path, name: str, ids: Sequence[str]) -> None:
 
 
 def _write_provenance(
-    output_dir: Path, identities: Sequence[Mapping[str, Any]], feature_source: Mapping[str, Any]
+    output_dir: Path, identities: Sequence[Mapping[str, Any]], feature_source: Mapping[str, Any] | None
 ) -> None:
     import hs2p
     import slide2vec
@@ -524,7 +953,7 @@ def _write_provenance(
         "slide2vec_version": str(getattr(slide2vec, "__version__", None)),
         "torch_version": str(torch.__version__),
         "bundles": list(identities),
-        "feature_source": dict(feature_source),
+        "feature_source": None if feature_source is None else dict(feature_source),
     }
     atomic_write_text(output_dir / PROVENANCE_FILENAME, json.dumps(provenance, indent=2) + "\n")
 

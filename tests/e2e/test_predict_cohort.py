@@ -1,8 +1,10 @@
-"""``soma.predict_cohort``: a trained run's set-shape bundles predict a cohort.
+"""``soma.predict_cohort`` and ``soma predict``: a trained run's set-shape bundles predict
+a cohort.
 
-The features come from a ready source. Each bundle writes one ``predictions.parquet``, in
-the format a run writes, and a ``not_predicted.parquet`` that lists the samples the source
-cannot serve. A relaunch skips the bundles already done.
+The features come from a ready source, or are rebuilt from the bundles' feature recipe
+through soma's cache. Each bundle writes one ``predictions.parquet``, in the format a run
+writes, and a ``not_predicted.parquet`` that lists the samples without features. A
+relaunch skips the bundles already done.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ import pandas as pd
 import yaml
 
 import soma
+from soma.cli import main as soma_main
 from soma.data import CachedSetSource
 from soma.evaluation import Predictions
 from tests.e2e.harness import CPU_EXECUTION, CPU_LOADER, learner_section, run_soma, sha256, trainer_section
@@ -144,6 +147,110 @@ def test_each_fold_bundle_predicts_its_own_held_out_samples_and_a_relaunch_resum
         sha256(files["fold_1"]),
         sha256(run.run_dir / "fold_1" / "predictions_test.parquet"),
     )
+    artifact.assert_passed()
+
+
+def test_soma_predict_rebuilds_a_cross_validated_run_s_features_through_the_cache(
+    tmp_path, monkeypatch, encoder_name, encoded_images, opened_files, scored_models, new_artifact
+):
+    """``soma predict`` on a 2-fold run directory with ``fold: bundle`` and ``subset:
+    test``, and no feature source: the features are rebuilt from the bundles' recipe
+    through soma's cache. With the run's cache root, no slide is read and no tile is
+    encoded, and each fold's ``predictions.parquet`` holds the same bytes as the run's own
+    test predictions for that fold."""
+    artifact = new_artifact("predict_cohort_cli_cv_folds")
+    cohort = make_slide_cohort(tmp_path / "cohort")
+    splits_csv = cohort.cv_splits(2)
+    run = run_soma(_cv_config(cohort, tmp_path, encoder_name, splits_csv), tmp_path / "config.yaml")
+    artifact.record_run("run", run)
+    artifact.check_training_reduced_loss("run", run)
+    slides = {(cohort.root / "slides" / f"{sid}.tif").resolve() for sid in cohort.sample_ids}
+
+    def predict(name: str, cache_root: Path) -> Path:
+        """``soma predict`` with a config of relative paths, run from ``tmp_path``."""
+        config = {
+            "predict": {"output_dir": name, "bundles": str(run.run_dir.relative_to(tmp_path)), "devices": ["cpu"]},
+            "cohort": {
+                "records": str(cohort.manifest("binary_classification").relative_to(tmp_path)),
+                "splits": str(splits_csv.relative_to(tmp_path)),
+                "subset": "test",
+                "fold": "bundle",
+            },
+            # No precision: the bundles decide it.
+            "features": {
+                "cache": {"root_dir": str(cache_root.relative_to(tmp_path))},
+                "execution": {key: value for key, value in CPU_EXECUTION.items() if key != "precision"},
+            },
+        }
+        (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
+        soma_main(["predict", f"{name}.yaml"])
+        return tmp_path / name
+
+    monkeypatch.chdir(tmp_path)
+    encoded_images.clear()
+    opened_files.clear()
+    scored_models.clear()
+    output_dir = predict("predicted", tmp_path / "cache")
+    artifact.check_equal("run_cache/tiles_encoded", sum(encoded_images), 0)
+    artifact.check_equal("run_cache/slides_read", len({path for path, _ in opened_files if path in slides}), 0)
+    artifact.check_equal("run_cache/model_passes", len(scored_models), 2)
+    for name in ("fold_0", "fold_1"):
+        artifact.check_equal(
+            f"run_cache/{name}/same_bytes_as_run_test",
+            sha256(output_dir / name / "predictions.parquet"),
+            sha256(run.run_dir / name / "predictions_test.parquet"),
+        )
+        artifact.check_equal(
+            f"run_cache/{name}/not_predicted", _not_predicted(output_dir / name / "not_predicted.parquet"), []
+        )
+    # plan.yaml spells out the recipe read from the bundles, every path absolute.
+    plan = yaml.safe_load((output_dir / "plan.yaml").read_text())
+    recipe = json.loads((run.run_dir / "fold_0" / "bundle" / "preprocessing.json").read_text())["features"]
+    artifact.check_equal("plan/sections", list(plan), ["predict", "cohort", "features", "extraction"])
+    artifact.check_equal("plan/encoder", plan["features"]["encoder"], recipe["encoder"])
+    artifact.check_equal("plan/precision", plan["features"]["execution"]["precision"], "fp32")
+    artifact.check_equal("plan/extraction_is_the_recipe", plan["extraction"] == recipe["extraction"], True)
+    paths = [
+        plan["predict"]["output_dir"],
+        *plan["predict"]["bundles"],
+        plan["cohort"]["records"],
+        plan["cohort"]["splits"],
+        plan["features"]["cache"]["root_dir"],
+    ]
+    artifact.check_equal("plan/paths_absolute", all(Path(path).is_absolute() for path in paths), True)
+    artifact.check_equal("plan/cache_root_is_the_run_s", plan["features"]["cache"]["root_dir"] == str(tmp_path / "cache"), True)
+
+    # The plan replays a finished prediction without work: no slide read, no tile encoded,
+    # no model pass, and no prediction file written.
+    files = {name: output_dir / name / "predictions.parquet" for name in ("fold_0", "fold_1")}
+    stamps = {name: _stamp(path) for name, path in files.items()}
+    encoded_images.clear()
+    opened_files.clear()
+    scored_models.clear()
+    soma_main(["predict", "predicted/plan.yaml"])
+    artifact.check_equal("replay/tiles_encoded", sum(encoded_images), 0)
+    artifact.check_equal("replay/slides_read", len({path for path, _ in opened_files if path in slides}), 0)
+    artifact.check_equal("replay/model_passes", len(scored_models), 0)
+    artifact.check_equal("replay/files_untouched", {name: _stamp(path) for name, path in files.items()} == stamps, True)
+
+    # A new cache root: the test slides of both folds are tiled and encoded again, and the
+    # predictions are the same.
+    test_ids = sorted(set(pd.read_csv(splits_csv, dtype=str).query("split == 'test'")["sample_id"]))
+    encoded_images.clear()
+    opened_files.clear()
+    fresh = predict("fresh", tmp_path / "new_cache")
+    artifact.check_at_least("new_cache/tiles_encoded", sum(encoded_images), 1)
+    artifact.check_equal(
+        "new_cache/slides_read_are_the_test_slides",
+        sorted({path.stem for path, _ in opened_files if path in slides}),
+        test_ids,
+    )
+    for name in ("fold_0", "fold_1"):
+        artifact.check_equal(
+            f"new_cache/{name}/same_bytes_as_run_test",
+            sha256(fresh / name / "predictions.parquet"),
+            sha256(run.run_dir / name / "predictions_test.parquet"),
+        )
     artifact.assert_passed()
 
 

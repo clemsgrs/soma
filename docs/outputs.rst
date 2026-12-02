@@ -196,21 +196,27 @@ The learner, in ``model.json``, is ``learner: {class, leaf}``:
   :func:`soma.save` has no leaf (``null``).
 
 The feature recipe, in a set-shape ``preprocessing.json``, is
-``features: {encoder, extraction, spacing_policy, supplied_coordinates}``. It
-holds the run's ``features.encoder``, the ``features.extraction`` the run
-extracted with (in full, with the values soma filled in) and
-``features.spacing_policy``, in the shape of the config's ``features`` section.
+``features: {encoder, extraction, spacing_policy, execution, supplied_coordinates}``.
+It holds the run's ``features.encoder``, the ``features.extraction`` the run
+extracted with (in full, with the values soma filled in),
+``features.spacing_policy`` and ``execution: {precision}``, the run's
+``features.execution.precision``, in the shape of the config's ``features``
+section. The precision is ``null`` when the run left it unset: then each
+encoder ran at its own recommended precision (a slide encoder and its tile
+encoder each at theirs), and a prediction leaves it unset too. A recipe written
+by an older soma has no ``execution``, and ``soma predict`` refuses it.
 When every slide has a ``mask_path``, soma tiles the slides with these masks, so
 the recorded segmentation method is ``precomputed_mask``.
 ``supplied_coordinates`` is ``true`` when the manifest gave each slide's tile
 coordinates (``coordinates_path``). Then soma did not tile the slides, and the
 recorded segmentation and tiling filter were not used. To make the same
-features, a prediction needs the same coordinates. ``features.execution`` and
-``features.cache`` are not part of the recipe: a prediction takes them from its
-own config. Two of their settings do change the features:
-``execution.precision`` and ``cache.dtype``. The recipe does not record them.
-For a run that reads the feature cache, the ``feature_source`` record covers
-them, through its ``cache_key`` and ``dtype``. A run with
+features, a prediction needs the same coordinates. ``soma predict`` extracts
+the features of a cohort with this recipe. The rest of ``features.execution``
+and ``features.cache`` are not part of the recipe: a prediction takes them from
+its own config. ``cache.dtype`` changes the stored features, and the recipe
+does not record it. For a run that reads the feature cache, the
+``feature_source`` record covers it, through its ``cache_key`` and ``dtype``. A
+run with
 ``features.cache.enabled: false`` records only the source type there. A run
 handed its features (``--feature-dir`` or a ``source``) records
 ``features: null``, and a bundle saved by hand has no ``features`` key.

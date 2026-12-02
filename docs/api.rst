@@ -396,8 +396,7 @@ Predict a cohort with a run's bundles
 -------------------------------------
 
 :func:`soma.predict_cohort` does these steps for each bundle of a run, and
-writes the predictions to disk. Give it the run directory, the cohort and the
-features:
+writes the predictions to disk. Give it the run directory and the cohort:
 
 .. code-block:: python
 
@@ -406,11 +405,31 @@ features:
    predictions = soma.predict_cohort(
        output_dir="predictions/new-cohort",
        bundles="runs/.../<run>",  # a run directory, or a list of bundles
-       records="new_cohort.csv",  # a sample_id column is enough
-       # the features of the new samples, extracted as the bundles' were
-       source=soma.data.CachedSetSource("features/"),
+       records="new_cohort.csv",  # sample_id and image_path, as in a run
+       # the cache root of the run, to reuse the features it extracted
+       features={"cache": {"root_dir": "cache/"}},
    )
    predictions["fold_0"].frame
+
+Each bundle of a run records how its features were extracted: the encoder, the
+extraction, the spacing policy and the precision. The function extracts the
+features of the samples to predict with this recipe, through the feature
+cache, as ``soma predict`` does. ``features`` sets only the cache and the
+execution of the extraction, and ``extraction`` only the slide reader
+(``{"tiling": {"backend": ...}}``).
+
+A bundle saved by hand, or of a run that was handed its features, records no
+recipe. Give the features of the samples, extracted as the bundles' were, as
+``source``:
+
+.. code-block:: python
+
+   predictions = soma.predict_cohort(
+       output_dir="predictions/new-cohort",
+       bundles="runs/.../<run>",
+       records="new_cohort.csv",  # a sample_id column is enough
+       source=soma.data.CachedSetSource("features/"),
+   )
 
 The result maps each bundle's name to its predictions. A bundle's name is its
 directory under ``output_dir``: ``fold_<k>`` for the bundles of a

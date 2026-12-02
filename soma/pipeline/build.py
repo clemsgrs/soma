@@ -1753,6 +1753,21 @@ def extraction_unit(plan: Plan | ExperimentConfig) -> str:
     return "slide" if annotation_sampled(plan) else "tile"
 
 
+def check_not_roi_table(records: str | Path) -> None:
+    """Refuse ``cohort.records`` that are the ROI table an annotation-sampled extraction
+    wrote: ROIs are extraction-internal (ADR 0021), the table is provenance, and each of its
+    rows names its ROI's parent slide as ``image_path``, so it would be read as that whole
+    slide."""
+    roi_columns = sorted({"region_x", "region_y"} & set(pd.read_csv(records, nrows=0).columns))
+    if roi_columns:
+        raise ValueError(
+            f"cohort.records {str(records)!r} has the ROI columns {roi_columns}: it is the ROI "
+            "table an annotation-sampled extraction wrote, and each of its rows would be read as "
+            "the whole slide its ROI was sampled from. Point cohort.records at the slide manifest "
+            "the ROIs were sampled from."
+        )
+
+
 def load_pipeline_data(config: ExperimentConfig) -> tuple[Cohort, ImageManifest, AnnotationManifest | None]:
     """Read the cohort and manifests a config names, validated against its head.
 
@@ -1764,15 +1779,7 @@ def load_pipeline_data(config: ExperimentConfig) -> tuple[Cohort, ImageManifest,
     from soma.plan import head_family
 
     records = config.cohort.records
-    roi_columns = sorted({"region_x", "region_y"} & set(pd.read_csv(records, nrows=0).columns))
-    if roi_columns:
-        # ROIs are extraction-internal (ADR 0021): their table is provenance, and its rows
-        # read as whole slides would be sampled again.
-        raise ValueError(
-            f"cohort.records {str(records)!r} has the ROI columns {roi_columns}: it is the ROI "
-            "table an annotation-sampled extraction wrote. Point cohort.records at the slide "
-            "manifest the ROIs were sampled from; each ROI inherits its slide's splits."
-        )
+    check_not_roi_table(records)
     cohort = load_cohort(config)
     image_manifest = ImageManifest.from_csv(records)
     annotation_manifest = None
@@ -1845,15 +1852,17 @@ def feature_recipe(
     ``features``): the plan's ``features.encoder``, the ``extraction`` the run extracted
     with (:func:`~soma.pipeline.extraction.resolve_pipeline_preprocessing`, filled in, and
     with segmentation ``precomputed_mask`` where :func:`soma.extract` switched to it) and
-    ``features.spacing_policy``, as plain values in the shape of ``features``, so
-    ``hydrate(FeaturesConfig, recipe)`` reads them back once ``supplied_coordinates`` is
-    removed. ``supplied_coordinates`` is ``True`` when the manifest named every slide's
-    tile coordinates (``coordinates_path``): no tiling ran, and the recorded segmentation
-    and tiling filter were not applied. ``execution`` and ``cache`` are left out: a
-    prediction takes them from its own config. ``execution.precision`` and
-    ``cache.dtype`` do change the features; for a run that reads the feature cache, the
-    bundle's ``feature_source`` records them (``cache_key``, ``dtype``), not the recipe.
-    ``None`` when the plan names no encoder."""
+    ``features.spacing_policy``, and ``execution.precision`` as the run set it, as plain
+    values in the shape of ``features``, so ``hydrate(FeaturesConfig, recipe)`` reads them
+    back once ``supplied_coordinates`` is removed. The precision is ``None`` when the run
+    left it unset: then each encoder ran at its own recommendation (a slide encoder and its
+    tile encoder each at theirs), and a prediction leaves it unset too.
+    ``supplied_coordinates`` is ``True`` when the manifest named every slide's tile
+    coordinates (``coordinates_path``): no tiling ran, and the recorded segmentation and
+    tiling filter were not applied. The rest of ``execution`` and ``cache`` are left out: a
+    prediction takes them from its own config. ``cache.dtype`` does change the stored
+    features; for a run that reads the feature cache, the bundle's ``feature_source``
+    records it (``dtype``), not the recipe. ``None`` when the plan names no encoder."""
     features = plan.features
     if features.encoder is None:
         return None
@@ -1861,6 +1870,7 @@ def feature_recipe(
         "encoder": plain(features.encoder),
         "extraction": plain(extraction),
         "spacing_policy": features.spacing_policy,
+        "execution": {"precision": plain(features.execution.precision)},
         "supplied_coordinates": bool(supplied_coordinates),
     }
 
