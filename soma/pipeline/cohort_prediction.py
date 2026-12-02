@@ -862,7 +862,7 @@ def _images(plan: Mapping[str, Any], ids: Sequence[str], *, unit: str) -> ImageM
             "the bundles' were."
         )
     segmentation = plan["extraction"].get("segmentation") or {}
-    if not supplied and segmentation.get("method") == "precomputed_mask":
+    if not supplied and unit != "tile" and segmentation.get("method") == "precomputed_mask":
         bare = [entry.sample_id for entry in images if entry.mask_path is None]
         if bare:
             raise ValueError(

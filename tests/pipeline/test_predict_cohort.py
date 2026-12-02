@@ -677,6 +677,23 @@ def test_a_recipe_tiled_with_masks_needs_a_mask_for_every_slide_to_predict(tmp_p
     assert not (tmp_path / "out").exists()
 
 
+def test_a_tile_level_recipe_with_masks_needs_no_mask_for_the_images_to_predict(tmp_path):
+    """Tile-level extraction reads each row as one pre-cropped image: it never tiles them
+    and never reads a mask."""
+    from soma.pipeline.cohort_prediction import _images
+
+    records = _slides(tmp_path, ["s0", "s1"], masks=False)
+    plan = {
+        "cohort": {"records": str(records)},
+        "features": {"supplied_coordinates": False},
+        "extraction": _masked_recipe()["extraction"],
+    }
+
+    images = _images(plan, ["s0", "s1"], unit="tile")
+
+    assert [entry.sample_id for entry in images] == ["s0", "s1"]
+
+
 def test_a_recipe_tiled_without_masks_refuses_slides_to_predict_that_all_have_one(tmp_path):
     """soma.extract would tile them with their masks, not with the recorded segmentation."""
     bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=feature_recipe())
