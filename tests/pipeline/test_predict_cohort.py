@@ -538,6 +538,25 @@ def test_a_bundle_that_records_no_feature_recipe_is_refused_without_a_source(tmp
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize("execution", ["no key", {}], ids=["no execution", "no precision"])
+def test_a_recipe_without_its_precision_is_refused_without_a_source(tmp_path, execution):
+    """An older soma wrote the recipe without the precision: it is not guessed."""
+    recipe = feature_recipe()
+    if execution == "no key":
+        del recipe["execution"]
+    else:
+        recipe["execution"] = execution
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=recipe)
+
+    refusal = (
+        r"(?s)run/bundle'\] record a feature recipe without its precision \(features\.execution\.precision\): "
+        r"an older soma wrote them.*Retrain them.*soma\.predict_cohort\(\.\.\., source=\.\.\.\)"
+    )
+    with pytest.raises(ValueError, match=refusal):
+        _rebuild(tmp_path, bundle, _slides(tmp_path, masks=False))
+    assert not (tmp_path / "out").exists()
+
+
 def test_bundles_that_record_different_feature_recipes_are_refused(tmp_path):
     other = feature_recipe()
     other["extraction"]["tiling"]["requested_spacing_um"] = 0.25
@@ -578,6 +597,22 @@ def test_a_features_key_the_bundles_decide_is_refused(tmp_path, features, match)
 
     with pytest.raises(ValueError, match=match):
         _rebuild(tmp_path, bundle, _slides(tmp_path), features=features)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    ("features", "match"),
+    [
+        ({"cache": False}, r"features\.cache is False, not a mapping.*To extract without a cache, set features\.cache\.enabled: false"),
+        ({"execution": 4}, r"features\.execution is 4, not a mapping.*such as \{batch_size: 256\}"),
+    ],
+    ids=["cache", "execution"],
+)
+def test_a_features_section_that_is_not_a_mapping_is_refused(tmp_path, features, match):
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=feature_recipe())
+
+    with pytest.raises(ValueError, match=match):
+        _rebuild(tmp_path, bundle, _slides(tmp_path, masks=False), features=features)
     assert not (tmp_path / "out").exists()
 
 
@@ -642,6 +677,20 @@ def test_a_recipe_tiled_with_masks_needs_a_mask_for_every_slide_to_predict(tmp_p
     assert not (tmp_path / "out").exists()
 
 
+def test_a_recipe_tiled_without_masks_refuses_slides_to_predict_that_all_have_one(tmp_path):
+    """soma.extract would tile them with their masks, not with the recorded segmentation."""
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=feature_recipe())
+    records = _slides(tmp_path, ["s0", "s1"])
+
+    refusal = (
+        r"(?s)recipe records the segmentation 'otsu'.*every slide to predict has a mask_path.*"
+        r"Drop the mask_path column.*soma\.predict_cohort\(\.\.\., source=\.\.\.\)"
+    )
+    with pytest.raises(ValueError, match=refusal):
+        _rebuild(tmp_path, bundle, records)
+    assert not (tmp_path / "out").exists()
+
+
 @pytest.mark.parametrize(
     ("recorded", "given", "match"),
     [
@@ -672,3 +721,15 @@ def test_a_relaunch_may_change_the_extraction_s_execution_but_not_its_cache(tmp_
     other = {"cache": {"root_dir": str(tmp_path / "other")}, "execution": execution}
     with pytest.raises(ValueError, match=r"differing keys: \['features\.cache\.root_dir'\]"):
         _rebuild(tmp_path, bundle, records, features=other)
+
+
+def test_a_set_shape_config_takes_the_whole_slide_settings_at_their_defaults():
+    """A config written for whole slides keeps its defaults: they do not apply."""
+    from soma.pipeline.cohort_prediction import cohort_prediction_kwargs
+
+    defaults = {"ensemble": False, "stitch": "pick_one", "restrict_to_mask": False, "split": "slides"}
+    config = {"predict": {"output_dir": "out", "bundles": "runs/r", **defaults}, "cohort": {"records": "r.csv"}}
+
+    kwargs = cohort_prediction_kwargs(config)
+
+    assert sorted(kwargs) == ["bundles", "extraction", "features", "output_dir", "records"]

@@ -8,8 +8,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+import yaml
 from slide2vec import ExecutionOptions
 
+import soma
 from soma.config import CacheOptions, FeaturesConfig
 from soma.pipeline import Pipeline
 from tests.experiment_configs import experiment
@@ -23,10 +25,9 @@ def cpu_only(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
 
 
-def test_a_cohort_with_a_mask_for_every_slide_records_the_precomputed_mask_segmentation(tmp_path: Path):
-    """``soma.extract`` tiles a cohort whose every slide has a ``mask_path`` with those
-    masks (segmentation ``precomputed_mask``), whatever method the config names. The
-    bundle records that method, so a later prediction tiles its slides the same way."""
+def _run(tmp_path: Path, *, precision: str | None):
+    """A run of the ``fake`` encoder over 4 slides, each with a tissue mask, its config
+    naming Otsu segmentation and ``precision``; returns its result and its records."""
     rows = []
     for index, label in enumerate(("tumor", "normal", "tumor", "normal")):
         sample_id = f"s{index}"
@@ -41,7 +42,9 @@ def test_a_cohort_with_a_mask_for_every_slide_records_the_precomputed_mask_segme
     features = FeaturesConfig(
         encoder="fake",
         extraction=extraction(SPACING_UM, TILE, method="otsu", masks=tissue_masks(0.5), tiling_fields=TIFFFILE),
-        execution=ExecutionOptions(num_gpus=1, num_workers_per_gpu=0, num_preprocessing_workers=0, precision="fp32"),
+        execution=ExecutionOptions(
+            num_gpus=1, num_workers_per_gpu=0, num_preprocessing_workers=0, precision=precision
+        ),
         cache=CacheOptions(enabled=False),
     )
     config = experiment(
@@ -53,8 +56,32 @@ def test_a_cohort_with_a_mask_for_every_slide_records_the_precomputed_mask_segme
         loaders={"batch_size": 1, "num_workers": 0, "pin_memory": False, "persistent_workers": False},
         trainer={"max_epochs": 1},
     )
+    return Pipeline(config).run(), records
 
-    result = Pipeline(config).run()
+
+def test_a_cohort_with_a_mask_for_every_slide_records_the_precomputed_mask_segmentation(tmp_path: Path):
+    """``soma.extract`` tiles a cohort whose every slide has a ``mask_path`` with those
+    masks (segmentation ``precomputed_mask``), whatever method the config names. The
+    bundle records that method, so a later prediction tiles its slides the same way."""
+    result, _ = _run(tmp_path, precision="fp32")
 
     recipe = json.loads((result.run_dir / "bundle" / "preprocessing.json").read_text())["features"]
     assert recipe["extraction"]["segmentation"]["method"] == "precomputed_mask"
+    assert recipe["execution"] == {"precision": "fp32"}
+
+
+def test_a_run_that_leaves_the_precision_unset_records_null_and_its_prediction_keeps_it(tmp_path: Path):
+    """Left unset, each encoder runs at its own recommended precision: a slide encoder and
+    its tile encoder may run at different ones. So the recipe records the run's null, not
+    one resolved precision, and a prediction extracts with it unset, as the run did."""
+    result, records = _run(tmp_path, precision=None)
+
+    recipe = json.loads((result.run_dir / "bundle" / "preprocessing.json").read_text())["features"]
+    assert recipe["execution"] == {"precision": None}
+
+    execution = {"num_gpus": 1, "num_workers_per_gpu": 0, "num_preprocessing_workers": 0}
+    soma.predict_cohort(
+        output_dir=tmp_path / "predicted", bundles=result.run_dir, records=records, features={"execution": execution}
+    )
+    plan = yaml.safe_load((tmp_path / "predicted" / "plan.yaml").read_text())
+    assert plan["features"]["execution"]["precision"] is None

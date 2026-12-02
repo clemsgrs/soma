@@ -199,9 +199,12 @@ The feature recipe, in a set-shape ``preprocessing.json``, is
 ``features: {encoder, extraction, spacing_policy, execution, supplied_coordinates}``.
 It holds the run's ``features.encoder``, the ``features.extraction`` the run
 extracted with (in full, with the values soma filled in),
-``features.spacing_policy`` and ``execution: {precision}``, the precision the
-encoder ran at (``features.execution.precision``, else the encoder's
-recommendation), in the shape of the config's ``features`` section.
+``features.spacing_policy`` and ``execution: {precision}``, the run's
+``features.execution.precision``, in the shape of the config's ``features``
+section. The precision is ``null`` when the run left it unset: then each
+encoder ran at its own recommended precision (a slide encoder and its tile
+encoder each at theirs), and a prediction leaves it unset too. A recipe written
+by an older soma has no ``execution``, and ``soma predict`` refuses it.
 When every slide has a ``mask_path``, soma tiles the slides with these masks, so
 the recorded segmentation method is ``precomputed_mask``.
 ``supplied_coordinates`` is ``true`` when the manifest gave each slide's tile

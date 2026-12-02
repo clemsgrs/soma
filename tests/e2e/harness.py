@@ -233,8 +233,8 @@ def check_feature_source(artifact: Artifact, name: str, bundle: Path, cache_entr
 def check_feature_recipe(artifact: Artifact, name: str, run: Run, *, supplied_coordinates: bool) -> dict[str, Any]:
     """The run's bundle records how its features were made, in ``preprocessing.json``'s
     ``features``: the plan's ``encoder``, its ``extraction`` resolved as the run extracted
-    with it, its ``spacing_policy``, the precision the encoder ran at (``fp32``, the fake
-    encoders') as ``execution.precision``, and ``supplied_coordinates``, whether the
+    with it, its ``spacing_policy``, the precision the run set (``fp32``) as
+    ``execution.precision``, and ``supplied_coordinates``, whether the
     manifest named each slide's tile coordinates (then no tiling ran). Read back from
     JSON, the first four hydrate into a ``FeaturesConfig`` with the plan's values. This
     holds for a cohort without a ``mask_path`` on every slide only: one with is tiled with

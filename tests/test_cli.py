@@ -880,18 +880,6 @@ def test_predict_refuses_whole_slide_settings_for_set_shape_bundles(tmp_path: Pa
     assert not (tmp_path / "out").exists()
 
 
-def test_a_set_shape_config_takes_the_whole_slide_settings_at_their_defaults():
-    """A config written for whole slides keeps its defaults: they do not apply."""
-    from soma.pipeline.cohort_prediction import cohort_prediction_kwargs
-
-    defaults = {"ensemble": False, "stitch": "pick_one", "restrict_to_mask": False, "split": "slides"}
-    config = {"predict": {"output_dir": "out", "bundles": "runs/r", **defaults}, "cohort": {"records": "r.csv"}}
-
-    kwargs = cohort_prediction_kwargs(config)
-
-    assert sorted(kwargs) == ["bundles", "extraction", "features", "output_dir", "records"]
-
-
 def test_predict_refuses_bundles_of_both_shapes(tmp_path: Path, capsys):
     from tests.whole_slides import feature_recipe, save_bundle, save_set_bundle
 

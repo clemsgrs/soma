@@ -149,8 +149,9 @@ def predict_cohort(
             patient-level bundle also needs ``patient_id``. To rebuild the features, the
             rows to predict also need ``image_path``, as in a run's records, and the other
             columns the bundles' extraction read: ``mask_path`` when it tiled every slide
-            with its tissue mask, ``coordinates_path`` when the run was given each slide's
-            tiles.
+            with its tissue mask (and, when it did not, not on every slide to predict:
+            :func:`soma.extract` would tile them with these masks), ``coordinates_path``
+            when the run was given each slide's tiles.
         source: The features of the samples, extracted as the bundles' were, such as
             ``soma.data.CachedSetSource("runs/.../features")``. Then ``features`` and
             ``extraction`` are refused.
@@ -207,9 +208,11 @@ def predict_cohort(
             that does not match ``splits``, an ``output_dir`` that is a bundle directory, or
             an ``output_dir`` written with another plan, other bundles, another feature
             source or other samples. Without ``source``: a bundle that records no feature
-            recipe, bundles that record different ones, a ``features`` or ``extraction``
-            key the bundles decide, set to another value than theirs, and records that do
-            not give what the recipe reads (``mask_path``, ``coordinates_path``).
+            recipe or one without its precision (an older soma wrote it), bundles that
+            record different ones, a ``features`` or ``extraction`` key the bundles decide,
+            set to another value than theirs, and records that do not give what the recipe
+            reads (``mask_path``, ``coordinates_path``) or give every slide a ``mask_path``
+            the recipe did not tile with.
     """
     plan, infos = _resolve(
         output_dir=output_dir,
@@ -353,6 +356,19 @@ def _recipe(infos: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "them. soma predict cannot rebuild their features. Predict them in Python with "
             "soma.predict_cohort(..., source=...), the features extracted as theirs were."
         )
+    older = [
+        info["path"]
+        for info in infos
+        if not isinstance(info["recipe"].get("execution"), Mapping) or "precision" not in info["recipe"]["execution"]
+    ]
+    if older:
+        raise ValueError(
+            f"bundle(s) {older} record a feature recipe without its precision "
+            "(features.execution.precision): an older soma wrote them, and the precision is part "
+            "of the feature cache key, so soma predict cannot rebuild their features. Retrain them "
+            "with this soma, or predict them in Python with soma.predict_cohort(..., source=...), "
+            "the features extracted as theirs were."
+        )
     first = infos[0]["recipe"]
     differing = sorted({key for info in infos[1:] for key in _differences(first, info["recipe"])})
     if differing:
@@ -393,12 +409,25 @@ def _feature_plan(
                 f"features.{key} is {given[key]!r}, but the bundles decide it: they record "
                 f"{recipe.get(key)!r}. Remove features.{key} from the config."
             )
+    for key, example in (("cache", "{root_dir: cache/}"), ("execution", "{batch_size: 256}")):
+        if given.get(key) is not None and not isinstance(given[key], Mapping):
+            hint = " To extract without a cache, set features.cache.enabled: false." if key == "cache" else ""
+            raise ValueError(
+                f"features.{key} is {given[key]!r}, not a mapping: give its settings, such as {example}.{hint}"
+            )
     execution = dict(given.get("execution") or {})
-    precision = (recipe.get("execution") or {}).get("precision")
+    # The run's precision, None when it left it unset: then each encoder runs at its own
+    # recommendation, the tile encoder of a slide encoder included, as in the run.
+    precision = recipe["execution"]["precision"]
     if execution.get("precision") is not None and str(execution["precision"]) != str(precision):
+        computed = (
+            f"at {precision!r}"
+            if precision is not None
+            else "at each encoder's recommended precision (their run left features.execution.precision unset)"
+        )
         raise ValueError(
             f"features.execution.precision is {execution['precision']!r}, but the bundles decide it: their "
-            f"features were computed at {precision!r}, and the precision is part of the feature cache "
+            f"features were computed {computed}, and the precision is part of the feature cache "
             "key. Remove features.execution.precision from the config."
         )
     execution["precision"] = precision
@@ -807,7 +836,8 @@ def _images(plan: Mapping[str, Any], ids: Sequence[str], *, unit: str) -> ImageM
     """The rows of ``cohort.records`` the features of ``ids`` are extracted from (the
     slides of each patient, for a patient-level bundle), once they give what the bundles'
     recipe read: each slide's tile coordinates when the run was given them, else none, and
-    each slide's tissue mask when the run tiled with masks."""
+    each slide's tissue mask when the run tiled with masks, else not one for every slide
+    (:func:`soma.extract` would tile them with these masks)."""
     from soma.data import ImageManifest
     from soma.data.validation import read_manifest_csv
 
@@ -841,6 +871,23 @@ def _images(plan: Mapping[str, Any], ids: Sequence[str], *, unit: str) -> ImageM
                 f"{len(bare)} slide(s) to predict have no mask_path: {bare[:20]}. Add their "
                 f"mask_path to {records}."
             )
+    method = segmentation.get("method")
+    if (
+        not supplied
+        and unit != "tile"
+        and method != "precomputed_mask"
+        and all(entry.mask_path is not None for entry in images)
+    ):
+        # soma.extract tiles a cohort whose every slide has a mask with those masks, whatever
+        # the recipe says. The masks are not dropped here: mask_path is part of the cache keys.
+        raise ValueError(
+            "the bundles' features were extracted from the tiles of each slide's own tissue "
+            f"segmentation (their recipe records the segmentation {method!r}), but every slide to "
+            f"predict has a mask_path in {records}, and soma.extract would tile them with these "
+            "masks instead. Drop the mask_path column to tile the slides as the bundles' were, or "
+            "predict in Python with soma.predict_cohort(..., source=...), the features extracted as "
+            "theirs were."
+        )
     return images
 
 

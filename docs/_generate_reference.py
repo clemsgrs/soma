@@ -262,7 +262,8 @@ def build_cli_rst() -> str:
            recipe decides, ``execution.precision`` included, to another value
            is refused; ``extraction.tiling.backend`` reads the slides with
            another reader, with a warning. The records must give the
-           ``mask_path`` of each slide when the run tiled with masks, and the
+           ``mask_path`` of each slide when the run tiled with masks, and not
+           give one to every slide when it did not. They must give the
            ``coordinates_path`` of each slide when the run was given tile
            coordinates. Each bundle writes
            ``<output_dir>/<bundle>/predictions.parquet``, one row per

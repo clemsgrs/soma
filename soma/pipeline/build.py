@@ -1845,27 +1845,25 @@ def feature_recipe(
     ``features``): the plan's ``features.encoder``, the ``extraction`` the run extracted
     with (:func:`~soma.pipeline.extraction.resolve_pipeline_preprocessing`, filled in, and
     with segmentation ``precomputed_mask`` where :func:`soma.extract` switched to it) and
-    ``features.spacing_policy``, and ``execution.precision``, the precision the encoder ran
-    at (``features.execution.precision``, else the encoder's recommendation), as plain
+    ``features.spacing_policy``, and ``execution.precision`` as the run set it, as plain
     values in the shape of ``features``, so ``hydrate(FeaturesConfig, recipe)`` reads them
-    back once ``supplied_coordinates`` is removed. ``supplied_coordinates`` is ``True``
-    when the manifest named every slide's tile coordinates (``coordinates_path``): no
-    tiling ran, and the recorded segmentation and tiling filter were not applied. The rest
-    of ``execution`` and ``cache`` are left out: a prediction takes them from its own
-    config. ``cache.dtype`` does change the stored features; for a run that reads the
-    feature cache, the bundle's ``feature_source`` records it (``dtype``), not the recipe.
-    ``None`` when the plan names no encoder."""
-    from soma.models.encoders import resolve_encoder_precision
-
+    back once ``supplied_coordinates`` is removed. The precision is ``None`` when the run
+    left it unset: then each encoder ran at its own recommendation (a slide encoder and its
+    tile encoder each at theirs), and a prediction leaves it unset too.
+    ``supplied_coordinates`` is ``True`` when the manifest named every slide's tile
+    coordinates (``coordinates_path``): no tiling ran, and the recorded segmentation and
+    tiling filter were not applied. The rest of ``execution`` and ``cache`` are left out: a
+    prediction takes them from its own config. ``cache.dtype`` does change the stored
+    features; for a run that reads the feature cache, the bundle's ``feature_source``
+    records it (``dtype``), not the recipe. ``None`` when the plan names no encoder."""
     features = plan.features
     if features.encoder is None:
         return None
-    precision = resolve_encoder_precision(features.execution.precision, encoder_name=features.encoder.name)
     return {
         "encoder": plain(features.encoder),
         "extraction": plain(extraction),
         "spacing_policy": features.spacing_policy,
-        "execution": {"precision": precision},
+        "execution": {"precision": plain(features.execution.precision)},
         "supplied_coordinates": bool(supplied_coordinates),
     }
 
