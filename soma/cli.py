@@ -1004,13 +1004,17 @@ def _build_prepare_croma_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _evaluation_targets(args: argparse.Namespace, predictions, *, unit: str | None = None):
+def _evaluation_targets(
+    args: argparse.Namespace, predictions, *, unit: str | None = None, recorded_columns: dict | None = None
+):
     """The cohort targets ``soma evaluate`` scores against: one split, or every row.
 
     A multi-output regression's ``value_<k>`` predictions read the same-named cohort
-    columns; any other noun reads its family's target keys. For the predictions of a
-    patient-level bundle (``unit`` ``patient``), the cohort's samples are collapsed to
-    their patients, and the splits with them.
+    columns; any other noun reads its family's target keys. Each key is read from the
+    column ``--targets`` gives, else from the one the bundle records
+    (``recorded_columns``), else from the column named as the key. For the predictions
+    of a patient-level bundle (``unit`` ``patient``), the cohort's samples are collapsed
+    to their patients, and the splits with them.
     """
     import pandas as pd
 
@@ -1021,18 +1025,55 @@ def _evaluation_targets(args: argparse.Namespace, predictions, *, unit: str | No
     from soma.pipeline.cohort_prediction import PATIENT_UNIT
 
     keys = _output_columns(predictions) or list(family_target_keys(predictions.task_family))
+    columns = _target_columns(args, keys, recorded_columns or {})
     collapse = "patient_id" if unit == PATIENT_UNIT else "sample_id"
     if args.splits is not None:
-        cohort = Cohort.from_csv(args.cohort, args.splits, targets=keys, allow_missing_test=True)
+        cohort = Cohort.from_csv(args.cohort, args.splits, targets=columns, allow_missing_test=True)
         return cohort.collapse(collapse).targets(args.split or "test", fold=args.fold or 0)
     if args.split is not None or args.fold is not None:
         raise ValueError("--split and --fold select from --splits; pass a splits CSV")
     records = read_manifest_csv(args.cohort)
     unsplit = pd.DataFrame({"sample_id": records["sample_id"], "split": "test"})
     cohort = Cohort.from_frames(
-        records, unsplit, targets=keys, sidecar_dir=Path(args.cohort).parent
+        records, unsplit, targets=columns, sidecar_dir=Path(args.cohort).parent
     )
     return cohort.collapse(collapse).targets("test")
+
+
+def _target_columns(args: argparse.Namespace, keys: list[str], recorded: dict) -> dict[str, str]:
+    """Each target key's column of ``--cohort``: the one ``--targets`` gives, else the one
+    the bundle records, else the key itself. A ``--targets`` key that is not a target of
+    the predictions is refused, and so is a column the cohort lacks."""
+    import pandas as pd
+
+    given: dict[str, str] = {}
+    for entry in args.targets or ():
+        key, _, column = entry.partition("=")
+        if not key or not column:
+            raise ValueError(f"--targets takes KEY=COLUMN, such as label=grade; got {entry!r}")
+        given[key] = column
+    unknown = [key for key in given if key not in keys]
+    if unknown:
+        raise ValueError(
+            f"--targets names {unknown}, which {'is' if len(unknown) == 1 else 'are'} not a target of "
+            f"{args.predictions}: its targets are {keys}"
+        )
+    columns = {key: str(given.get(key, recorded.get(key, key))) for key in keys}
+    header = set(pd.read_csv(args.cohort, nrows=0).columns)
+    for key, column in columns.items():
+        if column in header:
+            continue
+        origin = (
+            "as --targets gives" if key in given
+            else "the column the bundle records" if key in recorded
+            else "the column named as the target"
+        )
+        raise ValueError(
+            f"{args.cohort} has no column {column!r} for the target {key!r} ({origin}). Its columns "
+            f"are {sorted(header)}. When the run read the target from another column, give it "
+            f"with --targets {key}=COLUMN."
+        )
+    return columns
 
 
 def _read_predictions(path: str, *, mask_backend: str | None = None, num_workers: int | None = None):
@@ -1195,8 +1236,8 @@ def _evaluation_grid_targets(args: argparse.Namespace, predictions):
 def _check_slide_readers(args: argparse.Namespace, predictions) -> None:
     """Refuse ``--backend`` and ``--mask-backend`` for predictions that read no slide or no
     mask, ``--num-workers`` for predictions other than whole-slide label maps,
-    ``--threshold`` for predictions without scores, and ``--unpredicted exclude`` for grid
-    predictions."""
+    ``--threshold`` for predictions without scores, and ``--unpredicted exclude`` and
+    ``--targets`` for grid predictions."""
     from soma.evaluation import LabelMapPredictions, PointPredictions, SlideLabelMaps, SlidePoints
 
     given = [flag for flag, value in (("--backend", args.backend), ("--mask-backend", args.mask_backend)) if value]
@@ -1219,12 +1260,16 @@ def _check_slide_readers(args: argparse.Namespace, predictions) -> None:
         )
     if args.threshold is not None and not isinstance(predictions, (PointPredictions, SlidePoints)):
         raise ValueError(f"--threshold only applies to detection points; {args.predictions} holds none")
-    if args.unpredicted != "error" and isinstance(
-        predictions, (LabelMapPredictions, PointPredictions, SlideLabelMaps, SlidePoints)
-    ):
+    grid = isinstance(predictions, (LabelMapPredictions, PointPredictions, SlideLabelMaps, SlidePoints))
+    if args.unpredicted != "error" and grid:
         raise ValueError(
             "--unpredicted only applies to set-shape predictions; the label maps or points in "
             f"{args.predictions} are scored over every sample of their targets"
+        )
+    if args.targets and grid:
+        raise ValueError(
+            "--targets only applies to set-shape predictions; the label maps or points in "
+            f"{args.predictions} are scored against the annotation files of --cohort"
         )
 
 
@@ -1252,7 +1297,9 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         if isinstance(predictions, (LabelMapPredictions, PointPredictions, SlideLabelMaps, SlidePoints)):
             targets = _evaluation_grid_targets(args, predictions)
         else:
-            targets = _evaluation_targets(args, predictions, unit=recorded.get("unit"))
+            targets = _evaluation_targets(
+                args, predictions, unit=recorded.get("unit"), recorded_columns=recorded.get("targets")
+            )
         metrics = args.metrics or list(recorded.get("metrics") or []) or "default"
         if output is not None and args.unpredicted == "error":
             _refuse_not_predicted(output, predictions, targets)
@@ -1331,6 +1378,18 @@ def _build_evaluate_parser() -> argparse.ArgumentParser:
         "--splits",
         default=None,
         help="splits.csv; without it every row of --cohort is scored as one unsplit frame.",
+    )
+    parser.add_argument(
+        "--targets",
+        action="append",
+        default=None,
+        metavar="KEY=COLUMN",
+        help=(
+            "Read the target KEY (such as label) from COLUMN of --cohort, for set-shape "
+            "predictions; repeat it for each key. A bundle directory of a soma predict "
+            "output reads the columns its bundle records, and --targets replaces the ones "
+            "it names. Default: the column named as the key."
+        ),
     )
     parser.add_argument("--split", default=None, help="Split to score (default: test).")
     parser.add_argument("--fold", type=int, default=None, help="Fold to score (default: 0).")

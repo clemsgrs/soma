@@ -91,7 +91,7 @@ Available commands
    narrows the encoders to ``tile``, ``slide``, or ``patient``.
    :func:`soma.components` returns the same listing in Python.
 
-``soma evaluate PREDICTIONS --cohort CSV [--splits CSV --split NAME --fold N] [--metrics M ...] [--subgroups COL ...] [--unpredicted {error,exclude}] [--out JSON] [--backend NAME] [--mask-backend NAME] [--num-workers N] [--threshold T]``
+``soma evaluate PREDICTIONS --cohort CSV [--splits CSV --split NAME --fold N] [--targets KEY=COLUMN ...] [--metrics M ...] [--subgroups COL ...] [--unpredicted {error,exclude}] [--out JSON] [--backend NAME] [--mask-backend NAME] [--num-workers N] [--threshold T]``
    Score saved predictions against the targets in ``dataset.csv``,
    joined by ``sample_id``; no run directory is needed. ``PREDICTIONS``
    is a predictions parquet, a points parquet (detection), a
@@ -126,7 +126,15 @@ Available commands
    without points. A bundle directory of a ``soma predict`` output of
    set-shape bundles (``<output_dir>/<bundle>``) is scored as its
    ``predictions.parquet``, one bundle per call, with the metrics the
-   bundle records by default. ``--splits``
+   bundle records by default. Set-shape predictions read each target
+   key (such as ``label``) from the cohort column of the same name. A
+   bundle directory reads it from the column its run read instead,
+   which the bundle records (the head's ``targets``). ``--targets
+   KEY=COLUMN`` reads the key from ``COLUMN``; repeat it for each key.
+   It gives the columns for a predictions parquet, and replaces the
+   recorded column of each key it names for a bundle directory. A key
+   that is not a target of the predictions is refused, and so is
+   ``--targets`` for label maps or points. ``--splits``
    selects one split (default ``test``) of one fold (default ``0``);
    without it every row of the cohort is a target. Every prediction
    needs a target. A target without a prediction (set-shape

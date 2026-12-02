@@ -1107,12 +1107,17 @@ def build_set_fold(inputs: RunInputs, fold: int, fold_split: FoldSplit) -> FoldS
         # reports mean_pearson, not the family's single-value defaults).
         return list(getattr(head, "metrics", None) or resolve_metrics(task_family, evaluation.metrics))
 
+    # The cohort column each target key was read from, which ``soma evaluate`` reads; a key
+    # the head's ``targets`` do not map was read from the column of its own name.
+    target_columns = dict(head.params.get("targets") or {})
+
     def preprocessing(head, threshold) -> dict[str, Any]:
         return {
             "shape": "set",
             "unit": plan.unit,
             "task_family": task_family,
             "target_schema": {key: getattr(t, "__name__", str(t)) for key, t in head.target_schema.items()},
+            "targets": {key: str(target_columns.get(key, key)) for key in head.target_schema},
             "classes": _jsonable(head.classes),
             "metrics": _jsonable(metrics(head)),
             "feature_dim": int(feature_dim),

@@ -300,6 +300,86 @@ def test_soma_predict_rebuilds_a_cross_validated_run_s_features_through_the_cach
     artifact.assert_passed()
 
 
+def test_soma_evaluate_scores_a_bundle_against_the_target_columns_its_run_mapped(
+    tmp_path, capsys, encoder_name, new_artifact
+):
+    """A 2-fold run whose head reads its ``label`` from the column ``grade`` (``targets:
+    {label: grade}``), over a cohort CSV whose own ``label`` column holds each label
+    flipped. Each bundle records the mapping. ``soma predict`` with ``fold: bundle``, then
+    ``soma evaluate`` on each bundle directory, with that fold's split and no other
+    option: the run's own test metrics for that fold. On a run's predictions parquet,
+    ``--targets label=grade`` (with the run's ``--metrics``) gives the same metrics. On a
+    bundle directory, ``--targets
+    label=label`` replaces the recorded column: the flipped labels give an AUROC of one
+    minus the run's. A key that is not a target of the predictions is refused."""
+    artifact = new_artifact("predict_cohort_mapped_targets")
+    cohort = make_slide_cohort(tmp_path / "cohort")
+    splits_csv = cohort.cv_splits(2)
+    frame = pd.read_csv(cohort.manifest("binary_classification"))
+    frame["grade"] = frame["label"]
+    frame["label"] = 1 - frame["grade"]
+    records = cohort.root / "dataset_grade.csv"
+    frame.to_csv(records, index=False)
+    config = _cv_config(cohort, tmp_path, encoder_name, splits_csv)
+    config["cohort"]["records"] = str(records)
+    config["learner"]["params"]["head"]["params"] = {"targets": {"label": "grade"}}
+    run = run_soma(config, tmp_path / "config.yaml")
+    artifact.record_run("run", run)
+    artifact.check_training_reduced_loss("run", run)
+    artifact.check_at_least("run/test/auroc_mean", run.summary["test/auroc_mean"], 0.9)
+    for name in ("fold_0", "fold_1"):
+        recorded = json.loads((run.run_dir / name / "bundle" / "preprocessing.json").read_text())
+        artifact.check_equal(f"bundle/{name}/targets", recorded.get("targets"), {"label": "grade"})
+
+    predict = {
+        "predict": {"output_dir": str(tmp_path / "predicted"), "bundles": str(run.run_dir), "devices": ["cpu"]},
+        "cohort": {"records": str(records), "splits": str(splits_csv), "subset": "test", "fold": "bundle"},
+        "features": {
+            "cache": {"root_dir": str(tmp_path / "cache")},
+            "execution": {key: value for key, value in CPU_EXECUTION.items() if key != "precision"},
+        },
+    }
+    (tmp_path / "predict.yaml").write_text(yaml.safe_dump(predict, sort_keys=False))
+    soma_main(["predict", str(tmp_path / "predict.yaml")])
+
+    def evaluate(predictions: Path, fold: int, *options: str) -> dict:
+        out = tmp_path / "evaluation.json"
+        soma_main(
+            ["evaluate", str(predictions), "--cohort", str(records), "--splits", str(splits_csv),
+             "--fold", str(fold), *options, "--out", str(out)]
+        )
+        return json.loads(out.read_text())["metrics"]
+
+    run_tests = {
+        name: json.loads((run.run_dir / name / "metrics.json").read_text())["test"] for name in ("fold_0", "fold_1")
+    }
+    for fold, name in enumerate(("fold_0", "fold_1")):
+        artifact.check_equal(
+            f"evaluate/{name}/recorded_mapping", evaluate(tmp_path / "predicted" / name, fold), run_tests[name]
+        )
+        artifact.check_equal(
+            f"evaluate/{name}/parquet_with_targets",
+            evaluate(
+                run.run_dir / name / "predictions_test.parquet", fold, "--targets", "label=grade", "--metrics", "auroc"
+            ),
+            run_tests[name],
+        )
+    flipped = evaluate(tmp_path / "predicted" / "fold_0", 0, "--targets", "label=label")
+    artifact.check_equal(
+        "evaluate/override/flipped_auroc", round(flipped["auroc"], 9), round(1.0 - run_tests["fold_0"]["auroc"], 9)
+    )
+
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as refused:
+        evaluate(tmp_path / "predicted" / "fold_0", 0, "--targets", "grade=label")
+    error = capsys.readouterr().err
+    artifact.check_equal("evaluate/unknown_key/exit_code", refused.value.code, 2)
+    artifact.check_equal(
+        "evaluate/unknown_key/names_the_keys", "'grade'" in error and "['label']" in error, True
+    )
+    artifact.assert_passed()
+
+
 def _run_over_cached_bags(tmp_path: Path):
     """An ABMIL run handed a pooled cache of 17 bags (``--feature-dir``) under
     ``evaluation.unpredicted: exclude``: test sample s15 has no tiles and s16 the feature

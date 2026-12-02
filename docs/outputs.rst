@@ -174,7 +174,11 @@ is a directory of four files:
   from (the :func:`soma.extract.live_encoder` arguments). A detection bundle also
   records the score threshold chosen on tune, the matching distance and the class
   scheme (``class_scheme``, see :ref:`detection-classes`). A set-shape bundle
-  records how its features were made in ``features`` (see below).
+  records how its features were made in ``features`` (see below), and the
+  cohort column its run read each target key from in ``targets``, such as
+  ``{"label": "grade"}``. A key that the head's ``targets`` param does not map
+  is recorded with its own name, such as ``{"label": "label"}``. ``soma
+  evaluate`` reads these columns (see :ref:`cohort-score`).
 - ``provenance.json``: the soma, slide2vec and hs2p versions, the component
   record (see :ref:`component-record`), the selected epoch and its monitor
   (``selection_monitor``: the ``tune/`` name and its value), the fold
