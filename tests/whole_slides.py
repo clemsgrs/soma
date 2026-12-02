@@ -383,3 +383,28 @@ def marker_slide(height: int, width: int, markers) -> np.ndarray:
 def score(blue: float, gain: float = 1.0) -> float:
     """The score of a marker peak of logit ``gain * blue / 20``."""
     return float(torch.sigmoid(torch.tensor(gain * blue / 20, dtype=torch.float32)))
+
+
+# --- a decoder that fails ---------------------------------------------------------------- #
+
+
+class FailingDecoder(Decoder):
+    """Raises a ``ValueError`` on every forward. A bundle names it by its dotted path,
+    ``FAILING_DECODER``, so a device worker process imports it too and fails there."""
+
+    MESSAGE = "this decoder fails on every batch"
+
+    def __init__(self, *, input_dim: int, num_classes: int) -> None:
+        super().__init__()
+        self._num_classes = int(num_classes)
+
+    @property
+    def num_classes(self) -> int:
+        return self._num_classes
+
+    def forward(self, X):
+        raise ValueError(self.MESSAGE)
+
+
+#: The decoder leaf of a bundle whose model fails: :class:`FailingDecoder` by its dotted path.
+FAILING_DECODER = {"name": f"{__name__}.FailingDecoder", "params": {}}

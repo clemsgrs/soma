@@ -1228,6 +1228,12 @@ def _check_slide_readers(args: argparse.Namespace, predictions) -> None:
         )
 
 
+def _error_text(error: BaseException) -> str:
+    """``error``'s message, then each of its notes on a line of its own: a device worker's
+    error notes the worker's device and its log."""
+    return "\n".join([str(error), *getattr(error, "__notes__", ())])
+
+
 def _cmd_evaluate(args: argparse.Namespace) -> int:
     from rich.console import Console
     from rich.table import Table
@@ -1258,7 +1264,7 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
             unpredicted=args.unpredicted,
         )
     except (ValueError, KeyError, FileNotFoundError) as error:
-        print(f"Error: {error}", file=sys.stderr)
+        print(f"Error: {_error_text(error)}", file=sys.stderr)
         return 2
     table = Table(
         title=f"{predictions.task_family} — {evaluation.num_samples} samples",
@@ -1406,7 +1412,7 @@ def _cmd_predict(args: argparse.Namespace) -> int:
             kwargs = slide_prediction_kwargs(config)
             index = predict_slides(**kwargs)
     except (ValueError, FileNotFoundError) as error:
-        print(f"Error: {error}", file=sys.stderr)
+        print(f"Error: {_error_text(error)}", file=sys.stderr)
         return 2
     output_dir = Path(kwargs["output_dir"]).expanduser().resolve()
     if set_shape:
