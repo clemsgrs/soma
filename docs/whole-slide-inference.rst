@@ -487,9 +487,9 @@ error or dies, for example because it ran out of memory, the run stops:
 
 - the slide in progress leaves no partial map, points file or record;
 - the other device processes are stopped;
-- the error names the device and its log, ``<output_dir>/logs/worker_<k>.log``.
-  A one-line ``Error:`` message from ``soma predict`` does not: the full error
-  is then at the end of one of these logs.
+- the error names the device and its log, ``<output_dir>/logs/worker_<k>.log``,
+  also in the ``Error:`` message of ``soma predict``. When the process raised
+  an error, the full error is at the end of that log.
 
 With ``split: slides``, the other device processes first finish their own
 slides, then the run ends with the error.

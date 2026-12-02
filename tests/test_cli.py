@@ -991,6 +991,61 @@ def test_predict_refuses_a_set_shape_bundle_without_a_feature_recipe(tmp_path: P
     assert "soma.predict_cohort(..., source=...)" in error
 
 
+def test_predict_names_the_device_worker_and_its_log_when_one_raises(tmp_path: Path, capsys):
+    """With ``split: tiles``, a ``ValueError`` raised in a device worker keeps its message
+    in the ``Error:`` line, and the next line names the worker's device and its log. The
+    bundle's decoder fails on every batch; worker 0 gets the slide's first chunk, the first read."""
+    import numpy as np
+
+    from tests.whole_slides import (
+        FAILING_DECODER,
+        TIFFFILE,
+        FailingDecoder,
+        blocky,
+        save_bundle,
+        write_mask,
+        write_records,
+        write_slide,
+    )
+
+    slide = write_slide(tmp_path / "s0.tif", blocky(96, 96))
+    mask = write_mask(tmp_path / "s0_mask.tif", np.ones((96, 96)))
+    records = write_records(
+        tmp_path / "records.csv", [{"sample_id": "s0", "image_path": str(slide), "mask_path": str(mask)}]
+    )
+    bundle = save_bundle(tmp_path / "run" / "bundle", decoder=FAILING_DECODER)
+    output_dir = tmp_path / "out"
+    config = tmp_path / "predict.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "predict": {
+                    "output_dir": str(output_dir),
+                    "bundles": str(bundle),
+                    "batch_size": 1,
+                    "devices": ["cpu", "cpu"],
+                    "split": "tiles",
+                },
+                "cohort": {"records": records},
+                "extraction": {"tiling": {"overlap": 0.0, **TIFFFILE}},
+            }
+        )
+    )
+
+    error = _refused_predict(config, capsys)
+
+    log = output_dir.resolve() / "logs" / "worker_0.log"
+    assert f"Error: {FailingDecoder.MESSAGE}\ndevice worker 0 on cpu failed; its log: {log}\n" in error
+
+
+def test_predict_prints_an_error_without_notes_on_one_line(tmp_path: Path, capsys):
+    """A config refusal has no note: its ``Error:`` message is one line, as before."""
+    config = tmp_path / "predict.yaml"
+    config.write_text(yaml.safe_dump({"predict": {}}))
+
+    assert _refused_predict(config, capsys) == "Error: predict.output_dir is required\n"
+
+
 # --- Help / no-args ---
 
 
