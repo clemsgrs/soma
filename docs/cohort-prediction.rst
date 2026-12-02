@@ -182,6 +182,9 @@ on, a launch into the same output directory is refused when:
 
 A launch that stopped before ``provenance.json`` was written, such as at the
 feature check, predicted nothing. You can launch it again with another config.
+Then soma first deletes the tiling and the features that the stopped launch
+wrote under ``extraction/``, so the new launch does not read them. The cache
+keeps its features.
 
 .. _cohort-feature-check:
 

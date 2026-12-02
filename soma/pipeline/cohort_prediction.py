@@ -52,6 +52,7 @@ import importlib
 import json
 import logging
 import os
+import shutil
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -696,7 +697,7 @@ def _run(
     unit = infos[0]["unit"]
     targets, folds = _work(plan, unit=unit)
     _guard_not_a_bundle(output_dir)
-    _guard_plan(output_dir, plan)
+    replaced = _guard_plan(output_dir, plan)
     identities = _identities(plan)
     if folds is not None:
         identities = [{**identity, **fold} for identity, fold in zip(identities, folds)]
@@ -715,6 +716,12 @@ def _run(
     output_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_text(output_dir / PLAN_FILENAME, yaml.safe_dump(plan, sort_keys=False))
     if source is None and images is not None:
+        if replaced:
+            # The replaced plan's launch tiled and extracted other features under these
+            # ids: an uncached extraction resumes from its tiles, and a cached one serves
+            # its features before the cache's. The cache, outside these, is kept.
+            for work in ("tiling", "features"):
+                shutil.rmtree(output_dir / EXTRACTION_DIRNAME / work, ignore_errors=True)
         source = _extract(plan, images, unit=unit)
         feature_source, reasons = _check_source(output_dir, source, wanted, plan, pending_infos, check=check_features)
     elif source is None:
@@ -825,16 +832,20 @@ def _patients(frame, wanted: list[list[str]], *, records: str) -> list[list[str]
     return [list(dict.fromkeys(patient_of[sid] for sid in ids)) for ids in wanted]
 
 
-def _guard_plan(output_dir: Path, plan: Mapping[str, Any]) -> None:
+def _guard_plan(output_dir: Path, plan: Mapping[str, Any]) -> bool:
     """Refuse a launch whose plan differs from the one ``output_dir`` was written with,
     but for the keys a relaunch may change; log a changed ``batch_size``. A plan nothing
     was predicted from (no ``provenance.json``: the launch stopped before its first bundle,
-    such as at the feature check) binds nothing, and is replaced."""
+    such as at the feature check) binds nothing, and is replaced. Whether it is replaced
+    by one that differs: then the features its launch extracted into ``output_dir`` are
+    not this launch's."""
     path = output_dir / PLAN_FILENAME
-    if not path.is_file() or not (output_dir / PROVENANCE_FILENAME).is_file():
-        return
+    if not path.is_file():
+        return False
     saved = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     differing = _differences(_comparable(saved), _comparable(plan))
+    if not (output_dir / PROVENANCE_FILENAME).is_file():
+        return bool(differing)
     if differing:
         raise ValueError(
             f"Refusing to predict into {output_dir}: its {PLAN_FILENAME} differs from the "
@@ -851,6 +862,7 @@ def _guard_plan(output_dir: Path, plan: Mapping[str, Any]) -> None:
             output_dir,
             now,
         )
+    return False
 
 
 def _comparable(plan: Mapping[str, Any]) -> dict[str, Any]:

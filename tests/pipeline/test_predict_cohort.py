@@ -545,12 +545,14 @@ def test_fold_bundle_needs_a_bundle_that_records_its_fold(tmp_path):
 # --- features rebuilt from the bundles' recipe ------------------------------------------ #
 
 
-def _slides(tmp_path: Path, ids=("s0", "s1"), *, masks: bool = True, **columns) -> Path:
-    """128 px slides of random blocks, each with a tissue mask over all of it unless
-    ``masks`` is false, and their records."""
+def _slides(tmp_path: Path, ids=("s0", "s1"), *, masks: bool = True, seed: int = 0, **columns) -> Path:
+    """128 px slides of random blocks (the ``seed + index``-th for the ``index``-th id),
+    each with a tissue mask over all of it unless ``masks`` is false, and their records."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
     rows = []
     for index, sid in enumerate(ids):
-        row = {"sample_id": sid, "image_path": str(write_slide(tmp_path / f"{sid}.tif", blocky(128, 128, seed=index)))}
+        image = blocky(128, 128, seed=seed + index)
+        row = {"sample_id": sid, "image_path": str(write_slide(tmp_path / f"{sid}.tif", image))}
         if masks:
             row["mask_path"] = str(write_mask(tmp_path / f"{sid}_mask.tif", np.ones((128, 128), dtype=np.uint8)))
         rows.append({**row, **{key: values[index] for key, values in columns.items()}})
@@ -904,14 +906,15 @@ def test_a_prediction_config_has_no_key_to_skip_the_feature_check():
         cohort_prediction_kwargs(config)
 
 
-def _stored_as_fp16(tmp_path: Path, records: Path) -> dict:
-    """The identity of the features of ``records`` extracted with the masked recipe and
-    stored as fp16 (``features.cache.dtype: fp16``), under the cache root ``tmp_path / "cache"``."""
+def _trained_on(tmp_path: Path, records: Path, **cache) -> dict:
+    """The identity of the features of ``records`` extracted with the masked recipe under
+    the cache root ``tmp_path / "cache"``, with the ``cache`` settings (such as
+    ``dtype="fp16"``): the ``feature_source`` a bundle trained on them records."""
     by_hand = save_set_bundle(tmp_path / "by_hand" / "bundle", recipe=_masked_recipe())
-    cache = {"root_dir": str(tmp_path / "cache"), "dtype": "fp16"}
+    cache = {"root_dir": str(tmp_path / "cache"), **cache}
     with pytest.warns(UserWarning, match=r"record no identity"):
-        soma.predict_cohort(output_dir=tmp_path / "fp16", bundles=by_hand, records=records, features={"cache": cache})
-    return json.loads((tmp_path / "fp16" / "provenance.json").read_text())["feature_source"]
+        soma.predict_cohort(output_dir=tmp_path / "trained", bundles=by_hand, records=records, features={"cache": cache})
+    return json.loads((tmp_path / "trained" / "provenance.json").read_text())["feature_source"]
 
 
 def test_features_stored_at_another_dtype_are_refused_by_default_and_predicted_with_a_warning(tmp_path):
@@ -919,7 +922,7 @@ def test_features_stored_at_another_dtype_are_refused_by_default_and_predicted_w
     unset, so they are stored as fp32, the precision's dtype. The dtype is part of the cache
     key and of slide2vec's identity block: under warn, those differences follow from it."""
     records = _slides(tmp_path)
-    trained_on = _stored_as_fp16(tmp_path, records)
+    trained_on = _trained_on(tmp_path, records, dtype="fp16")
     bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=_masked_recipe(), provenance={"feature_source": trained_on})
 
     with pytest.raises(ValueError) as refused:
@@ -943,7 +946,7 @@ def test_a_prediction_the_feature_check_refused_is_relaunched_with_the_fix_into_
     """Its plan.yaml was written before the extraction, but nothing was predicted from it:
     the fix the refusal names (features.cache.dtype) does not need another output_dir."""
     records = _slides(tmp_path)
-    trained_on = _stored_as_fp16(tmp_path, records)
+    trained_on = _trained_on(tmp_path, records, dtype="fp16")
     bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=_masked_recipe(), provenance={"feature_source": trained_on})
     with pytest.raises(ValueError, match=r"set features\.cache\.dtype: fp16"):
         _rebuild(tmp_path, bundle, records)
@@ -956,9 +959,34 @@ def test_a_prediction_the_feature_check_refused_is_relaunched_with_the_fix_into_
     assert yaml.safe_load((tmp_path / "out" / "plan.yaml").read_text())["features"]["cache"]["dtype"] == "fp16"
 
 
+@pytest.mark.parametrize(
+    ("cache", "check_features"),
+    [({}, True), ({"enabled": False}, False)],
+    ids=["cache on", "cache off, unchecked"],
+)
+def test_a_relaunch_with_another_plan_after_a_refusal_predicts_from_its_own_features(tmp_path, cache, check_features):
+    """The refused launch tiled and extracted other slides under the same ids without the
+    cache, into the output directory's extraction; the relaunch with the right slides
+    predicts from the tiles and features it extracts, as into a fresh output_dir."""
+    records = _slides(tmp_path)
+    bundle = save_set_bundle(
+        tmp_path / "run" / "bundle", recipe=_masked_recipe(), provenance={"feature_source": _trained_on(tmp_path, records)}
+    )
+    with pytest.raises(ValueError, match=r"record the identity of the features they were trained on.*the source records none"):
+        _rebuild(tmp_path, bundle, _slides(tmp_path / "other", seed=2), features={"cache": {"enabled": False}})
+
+    features = {"cache": {"root_dir": str(tmp_path / "cache"), **cache}}
+    predicted = _rebuild(tmp_path, bundle, records, features=features, check_features=check_features)
+
+    fresh = soma.predict_cohort(
+        output_dir=tmp_path / "fresh", bundles=bundle, records=records, features=features, check_features=check_features
+    )
+    assert predicted["run"].frame.equals(fresh["run"].frame)
+
+
 def test_with_on_dtype_mismatch_warn_a_cache_key_that_differs_beyond_the_dtype_is_refused(tmp_path):
     records = _slides(tmp_path)
-    trained_on = {**_stored_as_fp16(tmp_path, records), "cache_key": "0123456789abcdef"}
+    trained_on = {**_trained_on(tmp_path, records, dtype="fp16"), "cache_key": "0123456789abcdef"}
     bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=_masked_recipe(), provenance={"feature_source": trained_on})
 
     with pytest.raises(ValueError, match=r"cache_key \(recorded '0123456789abcdef', current '\w+'\)"):
