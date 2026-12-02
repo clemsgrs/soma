@@ -33,6 +33,7 @@ from tests.experiment_configs import experiment
 from tests.whole_slides import (
     blocky,
     feature_recipe,
+    fold_provenance,
     save_bundle,
     save_set_bundle,
     write_mask,
@@ -742,18 +743,50 @@ def test_a_tile_level_recipe_with_masks_needs_no_mask_for_the_images_to_predict(
     assert list(predicted["run"].frame["sample_id"]) == ["s0", "s1"]
 
 
-def test_a_recipe_tiled_without_masks_refuses_slides_to_predict_that_all_have_one(tmp_path):
-    """soma.extract would tile them with their masks, not with the recorded segmentation."""
-    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=feature_recipe())
-    records = _slides(tmp_path, ["s0", "s1"])
+def test_an_otsu_recipe_predicts_slides_that_all_have_a_mask_and_a_partial_relaunch_does_the_rest(tmp_path):
+    """The recipe segments each slide itself, so the masks are not read, with a warning:
+    the predictions are those of the same slides without a mask_path. Each fold bundle
+    predicts its own test slide; a relaunch after one bundle's predictions are removed
+    extracts that bundle's slide alone and predicts it as the first launch did."""
+    records = _slides(tmp_path, ["s0", "s1", "s2", "s3"])
+    splits = tmp_path / "splits.csv"
+    roles = {0: ("test", "train", "train", "tune"), 1: ("train", "test", "tune", "train")}
+    pd.DataFrame(
+        [(fold, f"s{index}", role) for fold, row in roles.items() for index, role in enumerate(row)],
+        columns=["fold", "sample_id", "split"],
+    ).to_csv(splits, index=False)
+    bundles = [
+        save_set_bundle(
+            tmp_path / "run" / f"fold_{fold}" / "bundle",
+            recipe=feature_recipe(),
+            seed=fold,
+            provenance=fold_provenance(records, splits, fold),
+        )
+        for fold in (0, 1)
+    ]
 
-    refusal = (
-        r"(?s)recipe records the segmentation 'otsu'.*every slide to predict has a mask_path.*"
-        r"Drop the mask_path column.*soma\.predict_cohort\(\.\.\., source=\.\.\.\)"
-    )
-    with pytest.raises(ValueError, match=refusal):
-        _rebuild(tmp_path, bundle, records)
-    assert not (tmp_path / "out").exists()
+    def predict(output_dir: Path, records: Path):
+        return soma.predict_cohort(
+            output_dir=output_dir,
+            bundles=bundles,
+            records=records,
+            splits=splits,
+            fold="bundle",
+            features={"cache": {"root_dir": str(tmp_path / "cache")}},
+        )
+
+    with pytest.warns(UserWarning, match=r"^2 slide\(s\) have a mask_path that is not read"):
+        predicted = predict(tmp_path / "out", records)
+    assert {name: list(p.frame["sample_id"]) for name, p in predicted.items()} == {"fold_0": ["s0"], "fold_1": ["s1"]}
+    bare = tmp_path / "bare.csv"
+    pd.read_csv(records).drop(columns="mask_path").to_csv(bare, index=False)
+    unmasked = predict(tmp_path / "bare", bare)
+    assert all(predicted[name].frame.equals(unmasked[name].frame) for name in predicted)
+
+    (tmp_path / "out" / "fold_1" / "predictions.parquet").unlink()
+    with pytest.warns(UserWarning, match=r"^1 slide\(s\) have a mask_path that is not read"):
+        again = predict(tmp_path / "out", records)
+    assert again["fold_1"].frame.equals(predicted["fold_1"].frame)
 
 
 @pytest.mark.parametrize(

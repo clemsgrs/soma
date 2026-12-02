@@ -12,11 +12,12 @@ The golden hashes below are regression pins of that derivation (cache schema v2)
 from __future__ import annotations
 
 import dataclasses
+import inspect
 from dataclasses import replace
 
 import pytest
 import slide2vec
-from hs2p import FilterConfig, PreviewConfig, SegmentationConfig
+from hs2p import FilterConfig, PreviewConfig
 
 from soma.extract.cache import compute_cache_key
 from soma.extract.cache.keys import (
@@ -80,20 +81,14 @@ def test_compute_cache_key_hierarchical_conch():
     assert key != "b8c228c6666d9c68"  # the 1.x key of the same recipe
 
 
-def test_compute_cache_key_tile_virchow_has_precomputed_masks():
-    """The dataset has a mask for every sample, so soma promotes the segmentation method
-    to ``precomputed_mask``; ``has_precomputed_masks=True`` mirrors that promotion."""
-    preprocessing = extraction(1.0, 224, tiling_fields=_ASAP)
-    key = compute_cache_key(
-        kind="tile", encoder_name="virchow", preprocessing=preprocessing, has_precomputed_masks=True
-    )
+def test_compute_cache_key_tile_virchow_precomputed_mask():
+    """The key holds the segmentation method the extraction names: a dataset's masks do not
+    change it, so the helper takes no flag for them."""
+    preprocessing = extraction(1.0, 224, tiling_fields=_ASAP, method="precomputed_mask")
+    key = compute_cache_key(kind="tile", encoder_name="virchow", preprocessing=preprocessing)
     assert key == "1c7b23341398c215"
     assert key != "dc3b9499693b0772"  # the 1.x key of the same recipe
-    assert key == compute_cache_key(
-        kind="tile",
-        encoder_name="virchow",
-        preprocessing=replace(preprocessing, segmentation=SegmentationConfig(method="precomputed_mask")),
-    )
+    assert "has_precomputed_masks" not in inspect.signature(compute_cache_key).parameters
 
 
 def test_compute_cache_key_slide_prism_matches_soma_resolver():

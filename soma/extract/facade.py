@@ -29,7 +29,7 @@ from soma.data import AnnotationManifest, ImageManifest, require_coverage
 from soma.models.encoders.validation import resolve_preprocessing_config
 from soma.extract.rois import RoiSet
 from soma.extract.contracts import ExtractionArtifacts, FeatureProvenance
-from soma.extract.preprocessing.resolution import reconcile_dense_tiling
+from soma.extract.preprocessing.resolution import images_to_tile, reconcile_dense_tiling
 
 __all__ = ["extract"]
 
@@ -69,7 +69,13 @@ def extract(
             refused.
         execution: slide2vec's ``ExecutionOptions`` (batch size, precision, GPUs).
         extraction: slide2vec's ``PreprocessingConfig`` (tiling, segmentation, masks);
-            unset fields come from the encoder's recommendation.
+            unset fields come from the encoder's recommendation. Over whole slides, its
+            ``segmentation.method`` alone decides whether the rows' ``mask_path`` is read:
+            ``precomputed_mask`` tiles every slide with its mask and refuses a slide
+            without one; any other method reads no mask, leaves it out of the cache keys
+            and warns once when some slides have one. An annotation vocabulary in
+            ``masks`` reads each ``mask_path`` as the annotation raster, whatever the
+            method.
         dense: slide2vec's ``DenseOptions``: given, the features are token grids read
             and encoded at it; else one tensor per sample.
         spacing_policy: How a grid run reads a sample coarser than ``dense.spacing_um``
@@ -161,6 +167,9 @@ class _Extraction:
             raise TypeError(f"on_progress must be callable, got {type(on_progress).__name__}.")
         self._on_progress = on_progress
         self._engine = self._resolve_engine()
+        if self._engine == self._extract_pooled:
+            # The segmentation method alone decides whether the slides' masks are tiled with.
+            self._images = images_to_tile(self._preprocessing, images)
 
     def _resolve_engine(self) -> Callable[[], Any]:
         annotation_sampling = is_annotation_sampling(self._preprocessing.masks)

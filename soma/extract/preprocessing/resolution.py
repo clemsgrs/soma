@@ -1,16 +1,16 @@
 """Resolve what an extraction tiles with: the tiling reconciled with the dense read
-geometry, and the segmentation of a cohort whose every slide has a precomputed mask."""
+geometry, and the slide rows a pooled extraction tiles, with or without their masks."""
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import replace
-from typing import TYPE_CHECKING
 
 from hs2p import TilingConfig
 from slide2vec import DenseOptions, PreprocessingConfig
 
-if TYPE_CHECKING:
-    from soma.data import ImageManifest
+from soma.data.manifests import ImageManifest
+from soma.extract.preprocessing import is_annotation_sampling
 
 
 def reconcile_dense_tiling(preprocessing: PreprocessingConfig, dense: DenseOptions | None) -> PreprocessingConfig:
@@ -53,19 +53,47 @@ def reconcile_dense_tiling(preprocessing: PreprocessingConfig, dense: DenseOptio
     return preprocessing
 
 
-def prefer_precomputed_masks(preprocessing: PreprocessingConfig, images: ImageManifest) -> PreprocessingConfig:
-    """``preprocessing`` with segmentation ``precomputed_mask`` when every slide of
-    ``images`` has a ``mask_path``, else as held.
+def images_to_tile(preprocessing: PreprocessingConfig, images: ImageManifest) -> ImageManifest:
+    """The rows of ``images`` a pooled extraction over whole slides tiles with
+    ``preprocessing``: the segmentation method alone decides whether hs2p reads the
+    slides' masks (``mask_path``).
 
-    The pooled extraction over whole slides tiles such a cohort with its masks, whatever
-    method ``preprocessing`` names; the cache key and a set-shape bundle's feature recipe
-    record the method this returns.
+    ``precomputed_mask`` tiles every slide with its mask: ``images`` is returned as held,
+    and a slide without a ``mask_path`` is refused, by name. Any other method segments
+    each slide itself: the rows are returned without their ``mask_path``, so hs2p never
+    reads the masks and the cache keys do not depend on them. When some slides have one,
+    one warning says how many.
+
+    Under annotation sampling (an annotation vocabulary in ``preprocessing.masks``) each
+    ``mask_path`` is the annotation raster that selects the tiles: ``images`` is returned
+    as held, whatever the method. With supplied tile coordinates soma tiles nothing, so no
+    method reads a mask: none is required and none is warned about, and the cache keys
+    follow the same rule.
     """
+    if is_annotation_sampling(preprocessing.masks):
+        return images
+    tiled = not images.supplies_coordinates
     if preprocessing.segmentation.method == "precomputed_mask":
-        return preprocessing
-    if not all(record.mask_path is not None for record in images):
-        return preprocessing
-    return replace(preprocessing, segmentation=replace(preprocessing.segmentation, method="precomputed_mask"))
+        bare = [entry.sample_id for entry in images if entry.mask_path is None]
+        if bare and tiled:
+            raise ValueError(
+                "segmentation.method precomputed_mask tiles each slide with its tissue mask, but "
+                f"{len(bare)} slide(s) have no mask_path: {bare[:20]}{' ...' if len(bare) > 20 else ''}. "
+                "Add their mask_path, or set another segmentation.method to segment every slide."
+            )
+        return images
+    masked = sum(entry.mask_path is not None for entry in images)
+    if not masked:
+        return images
+    if tiled:
+        warnings.warn(
+            f"{masked} slide(s) have a mask_path that is not read: segmentation.method "
+            f"{preprocessing.segmentation.method!r} segments each slide itself. Set "
+            "segmentation.method: precomputed_mask to tile the slides with their masks.",
+            UserWarning,
+            stacklevel=4,
+        )
+    return ImageManifest([replace(entry, mask_path=None) for entry in images])
 
 
-__all__ = ["prefer_precomputed_masks", "reconcile_dense_tiling"]
+__all__ = ["images_to_tile", "reconcile_dense_tiling"]

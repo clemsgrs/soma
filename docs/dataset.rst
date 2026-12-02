@@ -25,7 +25,7 @@ Dataset format
 
 ``dataset.csv``
   | Required columns: ``sample_id``, ``image_path``, and the target columns the task head declares (``label`` for classification, ``value`` for regression, ``time`` and ``event`` (plus ``bin`` for discrete-time survival) for survival). The head's ``targets`` param maps a key to a differently named column, e.g. ``targets: {value: label}``.
-  | Optional columns: ``mask_path`` (pre-computed tissue mask, valid for every run), ``patient_id`` (required with ``cohort.collapse: patient_id``; the sampling unit leakage checks protect), ``coordinates_path`` (user-supplied tile coordinates for whole slides; see :ref:`preprocessing-supplied-coordinates`), ``split`` / ``fold`` (a single CSV may carry its own splits).
+  | Optional columns: ``mask_path`` (pre-computed tissue mask; whole slides are tiled with it only under ``segmentation.method: precomputed_mask``, see :ref:`preprocessing-segmentation-masks`),``patient_id`` (required with ``cohort.collapse: patient_id``; the sampling unit leakage checks protect), ``coordinates_path`` (user-supplied tile coordinates for whole slides; see :ref:`preprocessing-supplied-coordinates`), ``split`` / ``fold`` (a single CSV may carry its own splits).
   | Additional, unrecognized columns are carried along as per-sample metadata.
 
 One CSV feeds three readers, each validating only its own columns:

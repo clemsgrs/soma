@@ -55,8 +55,9 @@ Key settings
    * - ``extraction.segmentation.method``
      - Tissue segmentation method: ``sam2``, ``hsv``, ``otsu``, ``threshold``, or
        ``precomputed_mask``
-     - Set ``precomputed_mask`` when dataset rows provide tissue masks; soma
-       selects it automatically when every row has one
+     - Set ``precomputed_mask`` to tile with the tissue masks of ``mask_path``;
+       the other methods do not read them (see `Tissue masks and the segmentation
+       method`_)
    * - ``extraction.segmentation.sam2_device``
      - Device used for SAM2 tissue segmentation
      - Set explicitly when running SAM2 on GPU
@@ -147,6 +148,54 @@ part of the ROI-sampling cache identity, and so of the dense caches built on its
 the effective spacing is recorded in cache sidecars and run provenance. It is a soma
 setting (``features.spacing_policy``) because hs2p and slide2vec have no field for
 it.
+
+.. _preprocessing-segmentation-masks:
+
+Tissue masks and the segmentation method
+----------------------------------------
+
+A row of ``dataset.csv`` may give a tissue mask in ``mask_path``.
+``extraction.segmentation.method`` alone decides whether soma tiles the slides
+with these masks. The cohort file does not: with a method other than
+``precomputed_mask``, a slide has the same tiles with or without a ``mask_path``.
+
+.. list-table::
+   :header-rows: 1
+
+   * - ``segmentation.method``
+     - What soma does with ``mask_path``
+   * - ``precomputed_mask``
+     - Tiles each slide with its mask. Every slide needs a ``mask_path``. A slide
+       without one is refused before anything is written, and the error names it.
+   * - ``otsu``, ``hsv``, ``threshold``, ``sam2``
+     - Segments each slide itself and does not read the masks. When some slides
+       have a ``mask_path``, one warning per extraction says how many.
+
+A mask that is read is part of the cache keys. Under ``precomputed_mask``, a
+slide's ``mask_path`` is part of its tiling and feature cache keys, so a slide
+with another mask is tiled and extracted again. Under another method it is not
+part of them: the cache is reused when you add or remove the column.
+
+This rule holds for slide and patient runs, which tile whole slides. Other
+readers of ``mask_path`` keep their own rules:
+
+- With an annotation vocabulary in ``extraction.masks``, each ``mask_path`` is
+  the annotation raster that selects the tiles, whatever the method (see
+  `Annotation-restricted bags (slide and patient runs)`_).
+- With supplied tile coordinates (``coordinates_path``), soma tiles nothing, so
+  no method reads a mask and none is needed.
+- A tile-level run reads each image whole and never tiles it.
+- Whole-slide prediction reads ``mask_path`` with ``predict.restrict_to_mask``
+  (see :doc:`whole-slide-inference`).
+
+A set-shape bundle records the configured method in its feature recipe, and
+``soma predict`` uses that method (see :doc:`cohort-prediction`).
+
+Earlier soma releases tiled a slide with its mask whenever it had a
+``mask_path``, and recorded ``precomputed_mask`` when every slide had one. Their
+caches of a cohort where only some slides had a mask are not reused. Their
+caches of a cohort where every slide had a mask are reused once the config sets
+``precomputed_mask``.
 
 .. _preprocessing-source-masks:
 

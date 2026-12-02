@@ -205,8 +205,9 @@ section. The precision is ``null`` when the run left it unset: then each
 encoder ran at its own recommended precision (a slide encoder and its tile
 encoder each at theirs), and a prediction leaves it unset too. A recipe written
 by an older soma has no ``execution``, and ``soma predict`` refuses it.
-When every slide has a ``mask_path``, soma tiles the slides with these masks, so
-the recorded segmentation method is ``precomputed_mask``.
+The recorded segmentation method is the configured one, also when every slide
+has a ``mask_path``: only ``precomputed_mask`` tiles with the masks (see
+:ref:`preprocessing-segmentation-masks`).
 ``supplied_coordinates`` is ``true`` when the manifest gave each slide's tile
 coordinates (``coordinates_path``). Then soma did not tile the slides, and the
 recorded segmentation and tiling filter were not used. To make the same

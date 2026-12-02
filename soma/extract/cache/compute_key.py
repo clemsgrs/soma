@@ -14,17 +14,14 @@ the registry (the slide/patient encoder's ``tile_encoder`` metadata field) — p
 ``tile_encoder_name`` to override the auto-derivation.
 
 Contract (deliberately strict so the function stays a pure transform):
-- The auto-promotion to ``segmentation.method="precomputed_mask"`` that
-  ``FeatureExtractor`` performs by inspecting the dataset is not replicated here. If the
-  caller knows the dataset has precomputed masks for every sample, pass
-  ``has_precomputed_masks=True`` to mirror soma's promotion before hashing.
+- The key holds the segmentation method ``preprocessing`` names, as the extraction does:
+  the dataset's masks never change it (``precomputed_mask`` is the method that tiles
+  with them).
 - ``output_variant`` may be ``None``; it falls back to the encoder's registry default via
   :func:`slide2vec.encoders.resolve_encoder_output`.
 """
 
 from __future__ import annotations
-
-from dataclasses import replace
 
 from slide2vec import ExecutionOptions, PreprocessingConfig
 from slide2vec.encoders.registry import encoder_registry, resolve_encoder_output
@@ -53,23 +50,13 @@ def resolved_output_variant(encoder_name: str, requested: str | None) -> str:
     return str(resolved["output_variant"])
 
 
-def _resolve(
-    encoder_name: str,
-    preprocessing: PreprocessingConfig,
-    *,
-    has_precomputed_masks: bool = False,
-) -> PreprocessingConfig:
+def _resolve(encoder_name: str, preprocessing: PreprocessingConfig) -> PreprocessingConfig:
     """Return preprocessing with encoder-driven defaults filled in."""
-    resolved = resolve_preprocessing_config(
+    return resolve_preprocessing_config(
         preprocessing,
         encoder_name=encoder_name,
         model_metadata=encoder_registry.info(encoder_name),
     )
-    if has_precomputed_masks:
-        resolved = replace(
-            resolved, segmentation=replace(resolved.segmentation, method="precomputed_mask")
-        )
-    return resolved
 
 
 def compute_cache_key(
@@ -79,7 +66,6 @@ def compute_cache_key(
     preprocessing: PreprocessingConfig,
     execution: ExecutionOptions | None = None,
     output_variant: str | None = None,
-    has_precomputed_masks: bool = False,
     tile_encoder_name: str | None = None,
     dtype: str = "fp32",
 ) -> str:
@@ -87,11 +73,10 @@ def compute_cache_key(
 
     See module docstring for the explicit-inputs contract.
 
-    For slide/patient kinds, ``preprocessing`` / ``execution`` /
-    ``output_variant`` / ``has_precomputed_masks`` all describe the upstream
-    tile recipe; the slide- or patient-stage precision is the encoder's
-    recommendation. ``tile_encoder_name`` defaults to the slide/patient encoder's
-    registry-declared ``tile_encoder``.
+    For slide/patient kinds, ``preprocessing`` / ``execution`` / ``output_variant`` all
+    describe the upstream tile recipe; the slide- or patient-stage precision is the
+    encoder's recommendation. ``tile_encoder_name`` defaults to the slide/patient
+    encoder's registry-declared ``tile_encoder``.
 
     ``dtype`` is the on-disk storage precision (``cache.dtype`` resolved to
     ``'fp16'``/``'fp32'``).
@@ -100,7 +85,7 @@ def compute_cache_key(
         raise ValueError(f"unsupported kind '{kind}'; expected one of {_SUPPORTED_KINDS}")
 
     if kind in ("tile", "hierarchical"):
-        resolved_prep = _resolve(encoder_name, preprocessing, has_precomputed_masks=has_precomputed_masks)
+        resolved_prep = _resolve(encoder_name, preprocessing)
         builder = build_tile_cache_key if kind == "tile" else build_hierarchical_cache_key
         return builder(
             tile_encoder_name=encoder_name,
@@ -112,9 +97,7 @@ def compute_cache_key(
 
     # slide / patient — wrap an upstream tile recipe.
     resolved_tile_encoder = tile_encoder_name or encoder_registry.info(encoder_name)["tile_encoder"]
-    resolved_tile_prep = _resolve(
-        resolved_tile_encoder, preprocessing, has_precomputed_masks=has_precomputed_masks,
-    )
+    resolved_tile_prep = _resolve(resolved_tile_encoder, preprocessing)
     tile_dep = {
         "tile_encoder_name": resolved_tile_encoder,
         "tile_preprocessing": preprocessing_signature(resolved_tile_prep),

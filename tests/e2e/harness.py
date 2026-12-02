@@ -236,10 +236,8 @@ def check_feature_recipe(artifact: Artifact, name: str, run: Run, *, supplied_co
     with it, its ``spacing_policy``, the precision the run set (``fp32``) as
     ``execution.precision``, and ``supplied_coordinates``, whether the
     manifest named each slide's tile coordinates (then no tiling ran). Read back from
-    JSON, the first four hydrate into a ``FeaturesConfig`` with the plan's values. This
-    holds for a cohort without a ``mask_path`` on every slide only: one with is tiled with
-    its masks, and the recipe records segmentation ``precomputed_mask``. Returns the
-    recorded recipe."""
+    JSON, the first four hydrate into a ``FeaturesConfig`` with the plan's values.
+    Returns the recorded recipe."""
     from soma import Plan
     from soma.config import FeaturesConfig, hydrate
     from soma.pipeline.extraction import resolve_pipeline_preprocessing

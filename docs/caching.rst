@@ -64,7 +64,10 @@ has just tiled the slides open no file for this check.
 
 Sample identity includes ``sample_id``, ``image_path``, ``mask_path``, and the
 optional ``spacing_at_level_0`` declaration, read from each row of the image
-manifest. ``mask_path`` is the tissue or annotation-sampling mask; segmentation's
+manifest. ``mask_path`` is the tissue or annotation-sampling mask, and it is part
+of the identity only when the extraction reads it: under
+``segmentation.method: precomputed_mask``, or as the annotation raster of
+annotation sampling (see :ref:`preprocessing-segmentation-masks`). Segmentation's
 ``label_mask_path`` is excluded from ordinary feature identity but participates in
 the separate ROI-sampling cache. Delete affected caches before replacing source
 files in place.

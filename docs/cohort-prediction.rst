@@ -88,10 +88,12 @@ Relative paths resolve against the working directory. The keys:
        than the bundles' do. See :ref:`cohort-feature-check`.
    * - ``cohort.records``
      - The samples: a CSV with ``sample_id`` and ``image_path``, and the
-       columns the run's extraction read: ``mask_path`` when the run tiled
-       every slide with its tissue mask, ``coordinates_path`` when the run was
-       given each slide's tiles. A patient-level bundle also needs
-       ``patient_id``. No target is read. Required.
+       columns the run's extraction read: ``mask_path`` when its segmentation
+       method is ``precomputed_mask``, ``coordinates_path`` when the run was
+       given each slide's tiles. With another segmentation method, the masks
+       are not read, and a warning says how many slides have one (see
+       :ref:`preprocessing-segmentation-masks`). A patient-level bundle also
+       needs ``patient_id``. No target is read. Required.
    * - ``cohort.splits``
      - A splits CSV. Without it, every row of ``records`` is predicted.
    * - ``cohort.subset``
