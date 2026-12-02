@@ -13,6 +13,7 @@ import copy
 import dataclasses
 import json
 import re
+import shutil
 import warnings
 from pathlib import Path
 
@@ -982,6 +983,54 @@ def test_a_relaunch_with_another_plan_after_a_refusal_predicts_from_its_own_feat
         output_dir=tmp_path / "fresh", bundles=bundle, records=records, features=features, check_features=check_features
     )
     assert predicted["run"].frame.equals(fresh["run"].frame)
+
+
+@pytest.mark.parametrize(
+    ("cache", "launched_with", "refused", "holder"),
+    [
+        ("out/extraction", "cache", r"holds tiling cache entries", "tiling"),
+        ("out/extraction/features", "out/extraction/features", r"set features\.cache\.dtype: fp16", "features"),
+    ],
+    ids=["another run's tiling cache in extraction/tiling", "the cache root is extraction/features"],
+)
+def test_a_relaunch_with_another_plan_after_a_refusal_keeps_the_cache_entries_in_its_extraction(
+    tmp_path, cache, launched_with, refused, holder
+):
+    """Deleting the stopped launch's extraction/tiling or extraction/features would delete
+    the cache entries inside them: the relaunch is refused, and the entries are kept."""
+    records = _slides(tmp_path)
+    trained_on = _trained_on(tmp_path, records, root_dir=str(tmp_path / cache), dtype="fp16")
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=_masked_recipe(), provenance={"feature_source": trained_on})
+    with pytest.raises(ValueError, match=refused):
+        _rebuild(tmp_path, bundle, records, features={"cache": {"root_dir": str(tmp_path / launched_with)}})
+    entries = sorted((tmp_path / cache).rglob("cache_metadata.json"))
+    assert entries
+
+    held = re.escape(str(tmp_path / "out" / "extraction" / holder))
+    with pytest.raises(ValueError, match=rf"{held} holds cache entries.*another predict\.output_dir or features\.cache\.root_dir"):
+        _rebuild(tmp_path, bundle, records, features={"cache": {"root_dir": str(tmp_path / launched_with), "dtype": "fp16"}})
+    assert sorted((tmp_path / cache).rglob("cache_metadata.json")) == entries
+
+
+def test_a_relaunch_that_fails_to_delete_the_stopped_launch_s_extraction_keeps_its_plan(tmp_path, monkeypatch):
+    """plan.yaml is replaced only once the stopped launch's tiling and features are deleted:
+    a relaunch that stops before then leaves a plan that still differs, so the next launch
+    deletes them again instead of reading them."""
+    records = _slides(tmp_path)
+    trained_on = _trained_on(tmp_path, records, dtype="fp16")
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=_masked_recipe(), provenance={"feature_source": trained_on})
+    with pytest.raises(ValueError, match=r"set features\.cache\.dtype: fp16"):
+        _rebuild(tmp_path, bundle, records)
+    stopped = (tmp_path / "out" / "plan.yaml").read_text()
+
+    def fail(path, *args, **kwargs):
+        raise PermissionError(f"cannot delete {path}")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(shutil, "rmtree", fail)
+        with pytest.raises(PermissionError, match=r"cannot delete .*extraction"):
+            _rebuild(tmp_path, bundle, records, features={"cache": {"root_dir": str(tmp_path / "cache"), "dtype": "fp16"}})
+    assert (tmp_path / "out" / "plan.yaml").read_text() == stopped
 
 
 def test_with_on_dtype_mismatch_warn_a_cache_key_that_differs_beyond_the_dtype_is_refused(tmp_path):

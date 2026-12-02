@@ -714,14 +714,12 @@ def _run(
     else:
         feature_source, reasons = _check_source(output_dir, source, wanted, plan, pending_infos, check=check_features)
     output_dir.mkdir(parents=True, exist_ok=True)
+    if source is None and images is not None and replaced:
+        # Before the new plan is written: a launch that stops before then leaves a plan
+        # that still differs, so the next launch deletes them again.
+        _delete_stopped_extraction(output_dir)
     atomic_write_text(output_dir / PLAN_FILENAME, yaml.safe_dump(plan, sort_keys=False))
     if source is None and images is not None:
-        if replaced:
-            # The replaced plan's launch tiled and extracted other features under these
-            # ids: an uncached extraction resumes from its tiles, and a cached one serves
-            # its features before the cache's. The cache, outside these, is kept.
-            for work in ("tiling", "features"):
-                shutil.rmtree(output_dir / EXTRACTION_DIRNAME / work, ignore_errors=True)
         source = _extract(plan, images, unit=unit)
         feature_source, reasons = _check_source(output_dir, source, wanted, plan, pending_infos, check=check_features)
     elif source is None:
@@ -774,6 +772,28 @@ def _run(
     else:
         logger.info("every sample predicted by every bundle, under %s", output_dir)
     return results
+
+
+def _delete_stopped_extraction(output_dir: Path) -> None:
+    """Delete the tiling and the features a stopped launch of a replaced plan wrote under
+    ``output_dir``: they belong to other features under the same ids. An uncached
+    extraction resumes from its tiles, and a cached one serves its features before the
+    cache's. Raises ``ValueError``, before deleting anything, when either holds a cache
+    entry (a ``cache_metadata.json`` at any depth): a cache root is there."""
+    from soma.extract.cache import CACHE_METADATA_NAME
+
+    directories = [output_dir / EXTRACTION_DIRNAME / work for work in ("tiling", "features")]
+    for directory in directories:
+        if next(directory.rglob(CACHE_METADATA_NAME), None) is not None:
+            raise ValueError(
+                f"{directory} holds cache entries (a {CACHE_METADATA_NAME} under it). This launch "
+                f"replaces the plan of a launch that stopped before predicting, so soma deletes the "
+                f"tiling and the features that launch wrote there, and would delete these cache "
+                f"entries with them. Choose another predict.output_dir or features.cache.root_dir."
+            )
+    for directory in directories:
+        if directory.exists():
+            shutil.rmtree(directory)
 
 
 def _work(plan: Mapping[str, Any], *, unit: str) -> tuple[list[list[str]], list[dict[str, Any]] | None]:

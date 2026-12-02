@@ -184,7 +184,9 @@ A launch that stopped before ``provenance.json`` was written, such as at the
 feature check, predicted nothing. You can launch it again with another config.
 Then soma first deletes the tiling and the features that the stopped launch
 wrote under ``extraction/``, so the new launch does not read them. The cache
-keeps its features.
+keeps its features. If ``extraction/tiling`` or ``extraction/features`` holds
+cache entries, the launch is refused instead: choose another
+``predict.output_dir`` or ``features.cache.root_dir``.
 
 .. _cohort-feature-check:
 
