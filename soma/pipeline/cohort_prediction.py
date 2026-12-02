@@ -837,11 +837,14 @@ def _images(plan: Mapping[str, Any], ids: Sequence[str], *, unit: str) -> ImageM
     slides of each patient, for a patient-level bundle), once they give what the bundles'
     recipe read: each slide's tile coordinates when the run was given them, else none, and
     each slide's tissue mask when the run tiled with masks, else not one for every slide
-    (:func:`soma.extract` would tile them with these masks)."""
+    (:func:`soma.extract` would tile them with these masks). The records may not be the ROI
+    table an annotation-sampled extraction wrote."""
     from soma.data import ImageManifest
     from soma.data.validation import read_manifest_csv
+    from soma.pipeline.build import check_not_roi_table
 
     records = plan["cohort"]["records"]
+    check_not_roi_table(records)
     frame = read_manifest_csv(records)
     key = "patient_id" if unit == PATIENT_UNIT else "sample_id"
     wanted = set(ids)

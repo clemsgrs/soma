@@ -724,6 +724,18 @@ def test_the_records_must_give_tile_coordinates_as_the_run_was_given_them(tmp_pa
     assert not (tmp_path / "out").exists()
 
 
+def test_the_roi_table_of_an_annotation_sampled_extraction_is_refused(tmp_path):
+    """Its rows name the ROIs' parent slides as image_path: each would be extracted whole."""
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=feature_recipe())
+    records = _slides(tmp_path, ["s0_0_0", "s0_64_0"], masks=False, region_x=[0, 64], region_y=[0, 0])
+
+    refusal = r"(?s)has the ROI columns \['region_x', 'region_y'\].*Point cohort\.records at the slide manifest"
+    with pytest.raises(ValueError, match=refusal):
+        _rebuild(tmp_path, bundle, records)
+    assert not (tmp_path / "out").exists()
+    assert not (tmp_path / "cache").exists()
+
+
 def test_a_relaunch_may_change_the_extraction_s_execution_but_not_its_cache(tmp_path):
     bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=_masked_recipe())
     records = _slides(tmp_path)

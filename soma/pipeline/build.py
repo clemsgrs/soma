@@ -1753,6 +1753,21 @@ def extraction_unit(plan: Plan | ExperimentConfig) -> str:
     return "slide" if annotation_sampled(plan) else "tile"
 
 
+def check_not_roi_table(records: str | Path) -> None:
+    """Refuse ``cohort.records`` that are the ROI table an annotation-sampled extraction
+    wrote: ROIs are extraction-internal (ADR 0021), the table is provenance, and each of its
+    rows names its ROI's parent slide as ``image_path``, so it would be read as that whole
+    slide."""
+    roi_columns = sorted({"region_x", "region_y"} & set(pd.read_csv(records, nrows=0).columns))
+    if roi_columns:
+        raise ValueError(
+            f"cohort.records {str(records)!r} has the ROI columns {roi_columns}: it is the ROI "
+            "table an annotation-sampled extraction wrote, and each of its rows would be read as "
+            "the whole slide its ROI was sampled from. Point cohort.records at the slide manifest "
+            "the ROIs were sampled from."
+        )
+
+
 def load_pipeline_data(config: ExperimentConfig) -> tuple[Cohort, ImageManifest, AnnotationManifest | None]:
     """Read the cohort and manifests a config names, validated against its head.
 
@@ -1764,15 +1779,7 @@ def load_pipeline_data(config: ExperimentConfig) -> tuple[Cohort, ImageManifest,
     from soma.plan import head_family
 
     records = config.cohort.records
-    roi_columns = sorted({"region_x", "region_y"} & set(pd.read_csv(records, nrows=0).columns))
-    if roi_columns:
-        # ROIs are extraction-internal (ADR 0021): their table is provenance, and its rows
-        # read as whole slides would be sampled again.
-        raise ValueError(
-            f"cohort.records {str(records)!r} has the ROI columns {roi_columns}: it is the ROI "
-            "table an annotation-sampled extraction wrote. Point cohort.records at the slide "
-            "manifest the ROIs were sampled from; each ROI inherits its slide's splits."
-        )
+    check_not_roi_table(records)
     cohort = load_cohort(config)
     image_manifest = ImageManifest.from_csv(records)
     annotation_manifest = None
