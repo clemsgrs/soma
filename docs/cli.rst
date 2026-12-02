@@ -195,8 +195,10 @@ Available commands
    recipe decides, ``execution.precision`` included, to another value
    is refused; ``extraction.tiling.backend`` reads the slides with
    another reader, with a warning. The records must give the
-   ``mask_path`` of each slide when the run tiled with masks, and not
-   give one to every slide when it did not. They must give the
+   ``mask_path`` of each slide when the recipe's segmentation method
+   is ``precomputed_mask`` or its ``masks`` are an annotation
+   vocabulary; otherwise, the masks are not read, with a warning.
+   They must give the
    ``coordinates_path`` of each slide when the run was given tile
    coordinates. Before a bundle predicts, the identity of the
    features (their cache key, artifact kind, encoder name, feature

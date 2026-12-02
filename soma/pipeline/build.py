@@ -1850,9 +1850,8 @@ def feature_recipe(
 ) -> dict[str, Any] | None:
     """What a set-shape bundle records as its features (``preprocessing.json``'s
     ``features``): the plan's ``features.encoder``, the ``extraction`` the run extracted
-    with (:func:`~soma.pipeline.extraction.resolve_pipeline_preprocessing`, filled in, and
-    with segmentation ``precomputed_mask`` where :func:`soma.extract` switched to it) and
-    ``features.spacing_policy``, and ``execution.precision`` as the run set it, as plain
+    with (:func:`~soma.pipeline.extraction.resolve_pipeline_preprocessing`, filled in, its
+    segmentation method as configured) and ``features.spacing_policy``, and ``execution.precision`` as the run set it, as plain
     values in the shape of ``features``, so ``hydrate(FeaturesConfig, recipe)`` reads them
     back once ``supplied_coordinates`` is removed. The precision is ``None`` when the run
     left it unset: then each encoder ran at its own recommendation (a slide encoder and its

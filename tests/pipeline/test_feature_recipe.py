@@ -59,14 +59,15 @@ def _run(tmp_path: Path, *, precision: str | None):
     return Pipeline(config).run(), records
 
 
-def test_a_cohort_with_a_mask_for_every_slide_records_the_precomputed_mask_segmentation(tmp_path: Path):
-    """``soma.extract`` tiles a cohort whose every slide has a ``mask_path`` with those
-    masks (segmentation ``precomputed_mask``), whatever method the config names. The
-    bundle records that method, so a later prediction tiles its slides the same way."""
-    result, _ = _run(tmp_path, precision="fp32")
+def test_a_cohort_with_a_mask_for_every_slide_records_the_configured_segmentation(tmp_path: Path):
+    """The config names Otsu segmentation, so ``soma.extract`` segments each slide itself
+    and reads none of the masks, with a warning. The bundle records the configured method,
+    so a later prediction tiles its slides the same way."""
+    with pytest.warns(UserWarning, match=r"4 slide\(s\) have a mask_path that is not read"):
+        result, _ = _run(tmp_path, precision="fp32")
 
     recipe = json.loads((result.run_dir / "bundle" / "preprocessing.json").read_text())["features"]
-    assert recipe["extraction"]["segmentation"]["method"] == "precomputed_mask"
+    assert recipe["extraction"]["segmentation"]["method"] == "otsu"
     assert recipe["execution"] == {"precision": "fp32"}
 
 

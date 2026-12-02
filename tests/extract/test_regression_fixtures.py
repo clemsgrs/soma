@@ -46,9 +46,11 @@ def _build_dataset(tmp_path: Path) -> Dataset:
 
 
 def _regression_preprocessing() -> slide2vec.PreprocessingConfig:
+    # The fixture tiles the slide with its mask, as the stored embedding was extracted.
     return extraction(
         0.5,
         224,
+        method="precomputed_mask",
         tiling_fields={"backend": "openslide", "tolerance": 0.07},
         filter=FilterConfig(ref_tile_size=224, a_t=4),
     )

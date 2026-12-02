@@ -72,7 +72,6 @@ from soma.extract.slide_aggregation_spawn import spawn_slide_aggregation_workers
 from soma.extract.cache._types import PACKED_FILENAME
 from soma.extract.cache.keys import _jsonable
 from soma.data import CachedSetSource, ImageManifest
-from soma.extract.preprocessing.resolution import prefer_precomputed_masks
 from soma.extract.preprocessing.supplied_coordinates import stage_supplied_coordinates
 from soma.extract.slide2vec_adapter import (
     LoadedTiling,
@@ -316,10 +315,6 @@ class _PooledFeatureExtractor:
         )
         return Path("features") / encoder_name
 
-    def _effective_preprocessing(self) -> PreprocessingConfig:
-        """Resolve preprocessing, then prefer precomputed masks when every slide has one."""
-        return prefer_precomputed_masks(self._resolved_preprocessing(), self._images)
-
     def _resolved_output(self) -> dict[str, object]:
         encoder_info = encoder_registry.info(self._encoder.name)
         return resolve_encoder_output(
@@ -356,7 +351,7 @@ class _PooledFeatureExtractor:
                     f"encoders only, whose features form the slide bags; '{self._encoder.name}' "
                     f"is a {level}-level encoder."
                 )
-        cfg = self._effective_preprocessing()
+        cfg = self._resolved_preprocessing()
         _validate_preprocessing_runtime(
             encoder_name=self._encoder.name,
             encoder=self._encoder,
@@ -476,7 +471,7 @@ class _PooledFeatureExtractor:
         encoder_info = encoder_registry.info(self._encoder.name)
         level = resolve_encoder_level(self._encoder.name, encoder_info)
         resolved_output = self._resolved_output()
-        resolved_preprocessing = self._effective_preprocessing()
+        resolved_preprocessing = self._resolved_preprocessing()
         is_hierarchical = resolved_preprocessing.region_tile_multiple is not None
 
         loaded_tilings = load_tilings(
