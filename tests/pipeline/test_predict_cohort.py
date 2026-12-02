@@ -695,9 +695,10 @@ def test_a_features_section_that_is_not_a_mapping_is_refused(tmp_path, features,
     [
         ({"tiling": {"backend": "openslide", "overlap": 0.5}}, r"extraction\.tiling\.overlap"),
         ({"segmentation": {"method": "hsv"}}, r"extraction\.segmentation\.method"),
+        ({"segmentation": None}, r"extraction\.segmentation"),
         ({"masks": {"min_coverage": {"tissue": 0.1}}}, r"extraction\.masks\.min_coverage\.tissue"),
     ],
-    ids=["overlap", "segmentation", "coverage"],
+    ids=["overlap", "segmentation", "no segmentation", "coverage"],
 )
 def test_an_extraction_key_other_than_the_slide_reader_is_refused(tmp_path, extraction, named):
     bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=feature_recipe())

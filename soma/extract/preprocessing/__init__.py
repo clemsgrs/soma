@@ -55,6 +55,9 @@ def held_extraction(extraction: PreprocessingConfig, *, where: str = "extraction
             f"of the records. Remove {named}."
         )
     segmentation = extraction.segmentation
+    if segmentation is None:
+        # Not a section soma can read: left as given, for the caller's checks to report.
+        return extraction
     paths = {key: getattr(segmentation, key) for key in SAM2_PATH_KEYS if getattr(segmentation, key) is not None}
     if not paths:
         return extraction
