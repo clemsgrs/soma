@@ -28,7 +28,7 @@ import yaml
 from soma._internal.atomic_io import atomic_write_text
 from soma._internal.editable import SEALED, Editable
 from soma.extract.cache.options import CacheOptions
-from soma.extract.preprocessing import is_annotation_sampling
+from soma.extract.preprocessing import held_extraction, is_annotation_sampling
 from soma.models.encoders import EncoderLeaf
 from soma.registry import Component
 
@@ -66,7 +66,10 @@ class FeaturesConfig(Editable):
     step (grid shape). ``encoder``: a slide2vec encoder or ``composite`` (``None`` when the
     run is handed its features). ``extraction``, ``execution`` and ``dense`` are
     slide2vec's ``PreprocessingConfig``, ``ExecutionOptions`` and ``DenseOptions``, held as
-    given; an unset tiling comes from ``dense`` (grid) or the encoder preset.
+    given; an unset tiling comes from ``dense`` (grid) or the encoder preset. Two
+    exceptions: ``extraction.read_tiles_from`` and ``read_coordinates_from`` are refused,
+    and the SAM2 paths of ``extraction.segmentation`` are made absolute against the
+    working directory when the section is built.
     ``spacing_policy: native_if_coarser`` reads a coarser sample at its native spacing.
     """
 
@@ -83,6 +86,7 @@ class FeaturesConfig(Editable):
         _check_choice("features.kind", self.kind, ("cached", "live"))
         _check_choice("features.spacing_policy", self.spacing_policy, ("strict", "native_if_coarser"))
         _check_types(self, "features.", ("extraction", "execution", "dense", "cache"))
+        object.__setattr__(self, "extraction", held_extraction(self.extraction, where="features.extraction"))
         if self.encoder is not None:
             from soma.models.encoders import encoder_registry
 

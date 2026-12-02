@@ -23,7 +23,7 @@ from slide2vec import DenseOptions, ExecutionOptions, PreprocessingConfig
 from soma._internal.logging import ensure_default_logging
 from soma.extract import progress
 from soma.extract.cache.options import CacheOptions
-from soma.extract.preprocessing import is_annotation_sampling
+from soma.extract.preprocessing import held_extraction, is_annotation_sampling
 from soma.models.encoders import EncoderLeaf
 from soma.data import AnnotationManifest, ImageManifest, require_coverage
 from soma.models.encoders.validation import resolve_preprocessing_config
@@ -75,7 +75,9 @@ def extract(
             without one; any other method reads no mask, leaves it out of the cache keys
             and warns once when some slides have one. An annotation vocabulary in
             ``masks`` reads each ``mask_path`` as the annotation raster, whatever the
-            method.
+            method. ``read_tiles_from`` and ``read_coordinates_from`` are refused, and
+            the SAM2 paths of ``segmentation`` are made absolute against the working
+            directory before they are keyed.
         dense: slide2vec's ``DenseOptions``: given, the features are token grids read
             and encoded at it; else one tensor per sample.
         spacing_policy: How a grid run reads a sample coarser than ``dense.spacing_um``
@@ -157,7 +159,7 @@ class _Extraction:
         self._rois = rois
         self._grid = grid
         self._encoder = EncoderLeaf(name=encoder) if isinstance(encoder, str) else encoder
-        self._preprocessing = extraction if extraction is not None else PreprocessingConfig()
+        self._preprocessing = held_extraction(extraction if extraction is not None else PreprocessingConfig())
         self._dense = dense
         self._spacing_policy = spacing_policy
         self._execution = execution if execution is not None else ExecutionOptions()

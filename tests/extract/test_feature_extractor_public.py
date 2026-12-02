@@ -183,6 +183,27 @@ def test_unsupported_extraction_unit_fails_before_anything_runs(tmp_path: Path) 
     assert not (tmp_path / "output").exists()
 
 
+@pytest.mark.parametrize("setting", ["read_tiles_from", "read_coordinates_from"])
+def test_an_extraction_that_reads_tile_or_coordinate_archives_is_refused_before_anything_runs(
+    tmp_path: Path, setting: str
+) -> None:
+    from soma.config import CacheOptions
+
+    dataset_csv = tmp_path / "dataset.csv"
+    dataset_csv.write_text("sample_id,image_path\ns0,s0.tif\n", encoding="utf-8")
+
+    refusal = rf"^extraction\.{setting} is refused: .*tiling cache replaces read_coordinates_from.*coordinates_path column"
+    with pytest.raises(ValueError, match=refusal):
+        soma.extract(
+            ImageManifest.from_csv(dataset_csv),
+            encoder="phikon",
+            cache=CacheOptions(enabled=False),
+            extraction=extraction(0.5, 224, **{setting: tmp_path / "archives"}),
+            output_dir=tmp_path / "output",
+        )
+    assert not (tmp_path / "output").exists()
+
+
 def test_given_image_segmentation_extracts_dense_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
