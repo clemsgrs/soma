@@ -816,10 +816,10 @@ def _run(
 
 def _delete_stopped_extraction(output_dir: Path) -> None:
     """Delete the tiling and the features a stopped launch of a replaced plan wrote under
-    ``output_dir``: they belong to other features under the same ids. An uncached
-    extraction resumes from its tiles, and a cached one serves its features before the
-    cache's. Raises ``ValueError``, before deleting anything, when either holds a cache
-    entry (a ``cache_metadata.json`` at any depth): a cache root is there."""
+    ``output_dir``: they belong to other features under the same ids, and an uncached
+    extraction resumes from its tiles. Raises ``ValueError``, before deleting anything,
+    when either holds a cache entry (a ``cache_metadata.json`` at any depth): a cache root
+    is there."""
     from soma.extract.cache import CACHE_METADATA_NAME
 
     directories = [output_dir / EXTRACTION_DIRNAME / work for work in ("tiling", "features")]

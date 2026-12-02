@@ -69,7 +69,7 @@ from soma.extract.reporters import (
     _suppress_logger_noise_ctx,
 )
 from soma.extract.slide_aggregation_spawn import spawn_slide_aggregation_workers
-from soma.extract.cache._types import PACKED_FILENAME
+from soma.extract.cache._types import FEATURE_PAYLOAD_SUBDIRS, PACKED_FILENAME
 from soma.extract.cache.keys import _jsonable
 from soma.data import CachedSetSource, ImageManifest
 from soma.extract.preprocessing.supplied_coordinates import stage_supplied_coordinates
@@ -789,7 +789,12 @@ class _PooledFeatureExtractor:
         *,
         cache_resolution: FeatureCacheResolution,
     ) -> None:
-        """Keep the run-local feature dir as a lightweight pointer to the shared cache."""
+        """Keep the run-local feature dir as a lightweight pointer to the shared cache.
+
+        Deletes every payload an earlier extraction left there, the artifact
+        subdirectories of an uncached one included: a reader serves a local payload over
+        the cache's, so one left would be served under this cache entry's identity.
+        """
         feature_dir.mkdir(parents=True, exist_ok=True)
         for existing in itertools.chain(
             feature_dir.glob("*.pt"),
@@ -797,6 +802,9 @@ class _PooledFeatureExtractor:
             feature_dir.glob("*.npz"),
         ):
             existing.unlink()
+        for subdir in FEATURE_PAYLOAD_SUBDIRS:
+            if (feature_dir / subdir).is_dir():
+                shutil.rmtree(feature_dir / subdir)
 
     @staticmethod
     def _filter_tilings_for_ids(

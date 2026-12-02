@@ -16,7 +16,12 @@ import slide2vec.progress as slide2vec_progress
 from slide2vec.artifacts import TileEmbeddingArtifact
 
 from soma._internal.atomic_io import atomic_write_json
-from soma.extract.cache._types import CACHE_METADATA_NAME, MANIFEST_NAME, PROCESS_LIST_NAME
+from soma.extract.cache._types import (
+    CACHE_METADATA_NAME,
+    FEATURE_PAYLOAD_SUBDIRS,
+    MANIFEST_NAME,
+    PROCESS_LIST_NAME,
+)
 from soma.extract.cache.options import CacheOptions
 
 
@@ -98,13 +103,7 @@ def resolve_feature_payload_dir(path: Path | str) -> Path:
     image_embeddings/), and plain directories.
     """
     root = Path(path)
-    for subdir in (
-        "patient_embeddings",
-        "slide_embeddings",
-        "hierarchical_embeddings",
-        "tile_embeddings",
-        "image_embeddings",
-    ):
+    for subdir in FEATURE_PAYLOAD_SUBDIRS:
         candidate = root / subdir
         if candidate.is_dir():
             return candidate

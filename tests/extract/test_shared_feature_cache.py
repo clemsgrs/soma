@@ -10,6 +10,10 @@ again, over the features the entry holds. Until the new features are committed, 
 may vouch for what is on disk under that id: if the extraction fails, the next run of
 the first dataset extracts the sample again instead of reusing it (issue #768).
 
+An output directory can be shared too: a cached extraction into one where an extraction
+without the cache wrote its features serves the cache entry's features, not the ones
+left there (issue #806).
+
 These scenarios run real tiling and extraction of synthetic slides with the weight-free
 ``fake`` encoders.
 """
@@ -100,8 +104,11 @@ def _dataset(
     return ImageManifest.from_csv(path)
 
 
-def _extract(dataset: ImageManifest, root: Path, run: str, kind: str = "tile", on_progress=None):
-    """Extract ``kind`` features into the cache shared by every run under ``root``."""
+def _extract(
+    dataset: ImageManifest, root: Path, run: str, kind: str = "tile", on_progress=None, cache: bool = True
+):
+    """Extract ``kind`` features into the cache shared by every run under ``root``, or,
+    without ``cache``, into the run's output directory alone."""
     return soma.extract(
         dataset,
         encoder=ENCODERS[kind],
@@ -109,7 +116,7 @@ def _extract(dataset: ImageManifest, root: Path, run: str, kind: str = "tile", o
         execution=ExecutionOptions(
             num_gpus=1, num_workers_per_gpu=0, num_preprocessing_workers=0, batch_size=BATCH_SIZE
         ),
-        cache=CacheOptions(enabled=True, root_dir=root / "cache"),
+        cache=CacheOptions(enabled=cache, root_dir=root / "cache"),
         output_dir=root / run,
         on_progress=on_progress,
     )
@@ -217,6 +224,49 @@ def test_a_sample_another_dataset_failed_to_re_extract_is_listed_tbp_and_extract
     # slide01 is extracted again, from its own image.
     assert snapshots[-1].samples_cached == 1
     assert torch.equal(rerun.load("slide01"), extracted)
+
+
+@pytest.mark.parametrize(
+    "kind, left_by",
+    [
+        pytest.param("tile", "tile", id="tile"),
+        pytest.param("hierarchical", "hierarchical", id="hierarchical"),
+        pytest.param("slide", "slide", id="slide"),
+        # An uncached extraction of a patient encoder writes no patient features: the slide
+        # encoder's, under the slide ids, are what one leaves in a patient extraction's way.
+        pytest.param("patient", "slide", id="patient-over-slide-features"),
+    ],
+)
+@pytest.mark.parametrize("entry", ["filled-by-the-call", "already-held"])
+def test_a_cached_extraction_serves_the_cache_entry_over_what_an_uncached_one_left_in_its_output_dir(
+    tmp_path, cohort, kind, left_by, entry
+):
+    """An extraction without the cache wrote other slides' features under the same sample
+    ids into ``out``. The cached extraction into ``out``, and any source opened on its
+    feature directory afterwards, serve the features the same call serves from a fresh
+    output directory: the cache entry's."""
+    slides = _dataset(cohort, tmp_path, "slides", SLIDES[:2])
+    other_slides = _dataset(
+        cohort, tmp_path, "other", SLIDES[:2], images={"slide00": "slide02", "slide01": "slide03"}
+    )
+    if entry == "already-held":
+        fresh = _extract(slides, tmp_path, "fresh", kind)
+    uncached = _extract(other_slides, tmp_path, "out", left_by, cache=False)
+    left = {sample_id: uncached.load(sample_id).clone() for sample_id in uncached.sample_ids}
+    assert left
+
+    served = _extract(slides, tmp_path, "out", kind)
+
+    if entry == "filled-by-the-call":
+        fresh = _extract(slides, tmp_path, "fresh", kind)
+    expected = {sample_id: fresh.load(sample_id) for sample_id in fresh.sample_ids}
+    assert not any(
+        torch.equal(left[sample_id], features) for sample_id, features in expected.items() if sample_id in left
+    )
+    for source in (served, CachedSetSource(tmp_path / "out" / "features")):
+        assert sorted(source.sample_ids) == sorted(expected)
+        for sample_id, features in expected.items():
+            assert torch.equal(source.load(sample_id), features), sample_id
 
 
 def _fail_after_the_first_call(patch: pytest.MonkeyPatch, encoder: str, method: str) -> None:
