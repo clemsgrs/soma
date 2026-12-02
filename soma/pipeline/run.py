@@ -37,6 +37,7 @@ from soma.pipeline.build import (
     annotation_sampled,
     build_composite_dense_store,
     build_fold,
+    check_has_features,
     check_unpredicted,
     extraction_options,
     feature_recipe,
@@ -419,6 +420,8 @@ class Pipeline:
                     f"{num_folds} fold(s), indexed from 0."
                 )
         context = self._features(layout.run_dir)
+        if plan.shape == "set":
+            check_has_features(context.source)
         preprocessing = resolve_pipeline_preprocessing(plan)
         dense = None
         if plan.shape == "grid":

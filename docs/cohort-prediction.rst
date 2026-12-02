@@ -162,7 +162,9 @@ Each bundle's directory is named by the end of its path
 - No prediction is made up. A sample without features has no row, and
   ``not_predicted.parquet`` lists it (``sample_id``, ``reason``). The reason is
   ``no tiles``, ``feature status '<status>'`` or ``not in the source``. The
-  file is written even when it has no row.
+  file is written even when it has no row. When no sample to predict has
+  tiles, ``predictions.parquet`` has no row, and ``not_predicted.parquet``
+  lists every sample.
 
 With the run's cache root, ``cohort.fold: bundle`` and ``cohort.subset: test``,
 each bundle's ``predictions.parquet`` holds the same bytes as the run's own
@@ -269,6 +271,9 @@ Nothing to compare
   :func:`soma.save`, and of a run that read its features outside a soma cache
   (``soma run --feature-dir``, a ``source``, or ``features.cache.enabled:
   false``).
+- When no sample to predict has tiles, the features of a ``soma predict``
+  config are not checked: nothing was encoded, so nothing has an identity to
+  compare, and nothing is predicted.
 
 The features of a ``soma predict`` config are checked after they are extracted.
 When the check refuses them, the extracted features stay in the cache.

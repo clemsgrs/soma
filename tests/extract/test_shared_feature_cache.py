@@ -22,7 +22,6 @@ import pandas as pd
 import pytest
 import torch
 from slide2vec import ExecutionOptions
-from slide2vec.encoders.base import PatientEncoder
 from slide2vec.encoders.registry import encoder_registry
 
 import soma
@@ -30,55 +29,13 @@ from soma.config import CacheOptions
 from soma.data import CachedSetSource, ImageManifest
 from soma.testing import synthetic_cohort
 from tests.extraction_configs import extraction
+from tests.patient_encoders import FAKE_PATIENT_ENCODER
 
 SLIDES = ("slide00", "slide01", "slide02", "slide03")
 #: Every synthetic slide has 144 tiles, so one batch holds one slide.
 BATCH_SIZE = 256
 #: The encoder whose extraction fills each cache kind.
-ENCODERS = {"tile": "fake", "hierarchical": "fake", "slide": "fake-slide", "patient": "fake-patient"}
-
-
-class _FakePatientEncoder(PatientEncoder):
-    """``fake-patient``: a patient's embedding is the mean of its slides' ``fake-slide`` ones."""
-
-    def __init__(self, **kwargs) -> None:
-        self._device = torch.device("cpu")
-
-    @property
-    def encode_dim(self) -> int:
-        return 3
-
-    @property
-    def device(self) -> torch.device:
-        return self._device
-
-    def to(self, device):
-        self._device = torch.device(device)
-        return self
-
-    def encode_slide(self, tile_features, coordinates=None, *, tile_size_lv0=None):
-        return tile_features.float().mean(dim=0)
-
-    def encode_patient(self, slide_embeddings):
-        return slide_embeddings.float().mean(dim=0)
-
-
-if ENCODERS["patient"] not in encoder_registry:
-    encoder_registry.register(
-        ENCODERS["patient"],
-        _FakePatientEncoder,
-        metadata={
-            "level": "patient",
-            "tile_encoder": ENCODERS["tile"],
-            "tile_encoder_output_variant": "default",
-            "output_variants": {"default": {"encode_dim": 3}},
-            "default_output_variant": "default",
-            "supported_spacing_um": [0.5],
-            "default_spacing_um": 0.5,
-            "precision": "fp32",
-            "source": "",
-        },
-    )
+ENCODERS = {"tile": "fake", "hierarchical": "fake", "slide": "fake-slide", "patient": FAKE_PATIENT_ENCODER}
 
 
 @pytest.fixture(scope="module")

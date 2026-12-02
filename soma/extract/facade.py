@@ -58,7 +58,9 @@ def extract(
             pre-cropped image (``unit="tile"``). The cache keys each sample on its row.
         encoder: A slide2vec encoder name or ``{name, params}`` leaf.
         cache: The feature and tiling cache policy (``CacheOptions(enabled=False)`` writes
-            under ``output_dir`` only).
+            under ``output_dir`` only). A patient-level encoder needs the cache on: soma
+            combines each patient's slides there, so without it the extraction is refused
+            before any slide is tiled.
         annotations: The annotation rasters ROI sampling reads (``label_mask_path``);
             needed only to sample ROIs from whole slides.
         unit: What one row is: a whole slide or a pre-cropped image.
@@ -94,6 +96,13 @@ def extract(
         ``rois``, a :class:`~soma.data.GridSource` (``CachedGridSource``). An
         annotation-sampled grid source is keyed by ROI id and carries the
         :class:`~soma.extract.rois.RoiSet` as ``rois``.
+
+        A whole slide whose tiling kept no tile has no features (with a patient-level
+        encoder, a patient none of whose slides kept a tile): the set source does not
+        serve it and names it in ``empty_feature_samples``, and
+        ``extraction_provenance.json`` lists it under ``zero_sample_ids``. When no
+        sample has tiles, the source holds no sample, and its ``feature_dim`` raises an
+        error that names them.
     """
     return _Extraction(
         images,
@@ -109,6 +118,22 @@ def extract(
         output_dir=output_dir,
         on_progress=on_progress,
     ).run()
+
+
+def _refuse_uncached_patient_encoder(encoder_name: str) -> None:
+    """Refuse a patient-level encoder over whole slides without the feature cache: soma
+    aggregates the slides' features by patient in the cache only."""
+    from slide2vec.encoders.registry import encoder_registry, resolve_encoder_level
+
+    if encoder_name not in encoder_registry:
+        return  # unknown: the extraction names it when it loads the encoder
+    if resolve_encoder_level(encoder_name, encoder_registry.info(encoder_name)) == "patient":
+        raise ValueError(
+            f"Encoder '{encoder_name}' is a patient-level encoder: soma aggregates its slides' "
+            "features by patient through the feature cache only, and the cache is off. Turn the "
+            "feature cache on (CacheOptions(enabled=True), or features.cache.enabled: true in a "
+            "config)."
+        )
 
 
 def _report_tiled(sample_id: str) -> None:
@@ -170,6 +195,8 @@ class _Extraction:
         self._on_progress = on_progress
         self._engine = self._resolve_engine()
         if self._engine == self._extract_pooled:
+            if not cache.enabled:
+                _refuse_uncached_patient_encoder(self._encoder.name)
             # The segmentation method alone decides whether the slides' masks are tiled with.
             self._images = images_to_tile(self._preprocessing, images)
 
@@ -292,18 +319,24 @@ class _Extraction:
         )
         try:
             store = extractor.run(feature_dir="features")
+            # The samples without tiles: slides, or for a patient encoder the patients none
+            # of whose slides has tiles. The source must serve every other one.
             empty_sample_ids = tuple(store.empty_feature_samples)
             level = resolve_encoder_level(self._encoder.name, encoder_registry.info(self._encoder.name))
             empty = set(empty_sample_ids)
-            expected = (
-                list(dict.fromkeys(str(entry.patient_id) for entry in self._images))
+            ids = (
+                dict.fromkeys(str(entry.patient_id) for entry in self._images)
                 if level == "patient"
-                else [sample_id for sample_id in self._images.sample_ids if sample_id not in empty]
+                else self._images.sample_ids
             )
-            require_coverage(store, expected)
+            require_coverage(store, [sample_id for sample_id in ids if sample_id not in empty])
         finally:
             _release_parent_cuda_state()
-        kind = "hierarchical" if store.rank == 3 else "pooled_slide" if store.rank == 1 else "pooled_bag"
+        # From the extraction, not from a payload: a cohort without tiles has none.
+        if self._preprocessing.region_tile_multiple is not None:
+            kind = "hierarchical"
+        else:
+            kind = "pooled_bag" if level == "tile" else "pooled_slide"
         return self._completed(
             store,
             provenance=FeatureProvenance(

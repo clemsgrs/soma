@@ -3,8 +3,8 @@ from the features their recipe rebuilds.
 
 The scenarios of ``tests/e2e/test_predict_cohort.py`` cover a cross-validated run, a
 cohort without splits, the resume, and the rebuild through the cache. These tests cover
-the other units and source ranks, the learner record, the slide reader and the
-refusals.
+the other units and source ranks, the learner record, the slide reader, the samples
+without tiles and the refusals.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from soma.learn.bundle import record_builder, record_leaf
 from soma.pipeline.build import build_set_model
 from tests.experiment_configs import experiment
 from tests.extraction_configs import annotation_masks
+from tests.patient_encoders import FAKE_PATIENT_ENCODER
 from tests.whole_slides import (
     blocky,
     feature_recipe,
@@ -549,16 +550,20 @@ def test_fold_bundle_needs_a_bundle_that_records_its_fold(tmp_path):
 # --- features rebuilt from the bundles' recipe ------------------------------------------ #
 
 
-def _slides(tmp_path: Path, ids=("s0", "s1"), *, masks: bool = True, seed: int = 0, **columns) -> Path:
+def _slides(
+    tmp_path: Path, ids=("s0", "s1"), *, masks: bool = True, empty=(), seed: int = 0, **columns
+) -> Path:
     """128 px slides of random blocks (the ``seed + index``-th for the ``index``-th id),
-    each with a tissue mask over all of it unless ``masks`` is false, and their records."""
+    each with a tissue mask over all of it unless ``masks`` is false, and their records.
+    The mask of each id of ``empty`` is all background: tiled with it, the slide has no tile."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     rows = []
     for index, sid in enumerate(ids):
         image = blocky(128, 128, seed=seed + index)
         row = {"sample_id": sid, "image_path": str(write_slide(tmp_path / f"{sid}.tif", image))}
         if masks:
-            row["mask_path"] = str(write_mask(tmp_path / f"{sid}_mask.tif", np.ones((128, 128), dtype=np.uint8)))
+            tissue = np.zeros if sid in empty else np.ones
+            row["mask_path"] = str(write_mask(tmp_path / f"{sid}_mask.tif", tissue((128, 128), dtype=np.uint8)))
         rows.append({**row, **{key: values[index] for key, values in columns.items()}})
     return Path(write_records(tmp_path / "slides.csv", rows))
 
@@ -1138,3 +1143,55 @@ def test_an_unknown_dtype_mismatch_policy_is_refused(tmp_path):
 
     with pytest.raises(ValueError, match=r"predict\.on_dtype_mismatch must be one of \['error', 'warn'\], got 'ignore'"):
         _predict(tmp_path, bundle, ["a"], _bags(["a"]), on_dtype_mismatch="ignore")
+
+
+# --- samples without tiles ------------------------------------------------------------- #
+
+
+def test_a_cohort_no_slide_of_which_has_tiles_is_listed_not_predicted_and_a_relaunch_does_no_work(tmp_path):
+    """The bundle records the identity of the features it was trained on. Each slide to
+    predict is tiled with an all-background mask, so it has no tile: nothing is encoded into
+    the new cache root's entry, and nothing is predicted."""
+    trained_on = _trained_on(tmp_path, _slides(tmp_path / "trained"))
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=_masked_recipe(), provenance={"feature_source": trained_on})
+    records = _slides(tmp_path / "background", empty=("s0", "s1"))
+    features = {"cache": {"root_dir": str(tmp_path / "new-cache")}}
+
+    predicted = _rebuild(tmp_path, bundle, records, features=features)
+
+    assert predicted["run"].frame.empty
+    written = [tmp_path / "out" / "run" / name for name in ("predictions.parquet", "not_predicted.parquet")]
+    assert pd.read_parquet(written[1]).to_dict("records") == [
+        {"sample_id": "s0", "reason": "no tiles"},
+        {"sample_id": "s1", "reason": "no tiles"},
+    ]
+    written.append(tmp_path / "out" / "extraction" / "extraction_provenance.json")
+    stamps = [path.stat().st_mtime_ns for path in written]
+
+    again = _rebuild(tmp_path, bundle, records, features=features)
+
+    assert again["run"].frame.empty
+    assert [path.stat().st_mtime_ns for path in written] == stamps
+
+
+def test_a_patient_no_slide_of_which_has_tiles_is_listed_not_predicted_and_the_others_are_predicted(tmp_path):
+    """Patient pA's two slides have no tiles; pB has one slide with tiles and one without.
+    pB is predicted as it is alone in a cohort."""
+    recipe = _masked_recipe(encoder={"name": FAKE_PATIENT_ENCODER, "params": {}})
+    bundle = _set_bundle(tmp_path / "run" / "bundle", unit="patient", feature_dim=3, recipe=recipe)
+    patients = {"patient_id": ["pA", "pA", "pB", "pB"]}
+    records = _slides(tmp_path, ["s0", "s1", "s2", "s3"], empty=("s0", "s1", "s3"), **patients)
+
+    with pytest.warns(UserWarning, match=r"record no identity"):
+        predicted = _rebuild(tmp_path, bundle, records)
+
+    assert list(predicted["run"].frame["sample_id"]) == ["pB"]
+    assert pd.read_parquet(tmp_path / "out" / "run" / "not_predicted.parquet").to_dict("records") == [
+        {"sample_id": "pA", "reason": "no tiles"}
+    ]
+    alone = tmp_path / "alone.csv"
+    pd.read_csv(records).query("patient_id == 'pB'").to_csv(alone, index=False)
+    cache = {"cache": {"root_dir": str(tmp_path / "cache")}}
+    with pytest.warns(UserWarning, match=r"record no identity"):
+        expected = soma.predict_cohort(output_dir=tmp_path / "alone", bundles=bundle, records=alone, features=cache)
+    assert predicted["run"].frame.equals(expected["run"].frame)

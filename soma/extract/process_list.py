@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 from pathlib import Path
-from typing import Sequence
+from typing import Collection, Sequence
 
 
 _PENDING_FEATURE_PATH_SENTINEL = "__soma_pending_feature_path__"
@@ -63,6 +63,29 @@ def _normalize_process_list_for_embedding(process_list_path: Path) -> None:
             fieldnames=fieldnames,
             rows=rows,
         )
+
+
+def _mark_samples_empty(process_list_path: Path, sample_ids: Collection[str]) -> None:
+    """List ``sample_ids`` (slides without tiles) as ``empty`` in a feature manifest that
+    slide2vec wrote: it embeds only the slides with tiles, and leaves the others ``tbp``."""
+    wanted = {str(sample_id) for sample_id in sample_ids}
+    if not wanted or not process_list_path.is_file():
+        return
+    with process_list_path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = list(reader.fieldnames or [])
+        rows = list(reader)
+    if "feature_status" not in fieldnames:
+        return
+    changed = False
+    for row in rows:
+        if str(row.get("sample_id")) in wanted and row.get("feature_status") != "empty":
+            row["feature_status"] = "empty"
+            if "feature_path" in fieldnames:
+                row["feature_path"] = ""
+            changed = True
+    if changed:
+        _rewrite_process_list_rows(process_list_path, fieldnames=fieldnames, rows=rows)
 
 
 def _restore_process_list_after_embedding(process_list_path: Path) -> None:

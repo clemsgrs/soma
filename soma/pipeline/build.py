@@ -112,6 +112,7 @@ __all__ = [
     "build_set_fold",
     "build_set_model",
     "bundle_encoder_stage",
+    "check_has_features",
     "check_unpredicted",
     "extraction_options",
     "extraction_unit",
@@ -970,6 +971,29 @@ def _set_fold_records(inputs: RunInputs, fold: int, fold_split: FoldSplit, *, lo
         test_not_predicted={name: not_predicted(test_output[name]) for name in tests_items},
         records_by_id=records_by_id,
         train_records=list(train_records),
+    )
+
+
+def check_has_features(source) -> None:
+    """Refuse a set-shape run whose source serves no sample: no fold has anything to train
+    on. Each sample the feature manifest lists is named with why it has no features. This
+    comes before ``evaluation.unpredicted``, which no policy could satisfy then."""
+    if source.sample_ids:
+        return
+    by_reason: dict[str, list[str]] = {}
+    for sample_id, status in (_feature_statuses(source) or {}).items():
+        by_reason.setdefault(_not_predicted_reason(status), []).append(sample_id)
+    listed = "; ".join(f"{sorted(ids)} ({reason})" for reason, ids in by_reason.items())
+    advice = (
+        " A slide has no tiles when tiling finds no tissue in it: check its image, its tissue "
+        "mask (mask_path) and how the extraction finds tissue (extraction.segmentation, "
+        "extraction.masks)."
+        if NO_TILES in by_reason
+        else ""
+    )
+    raise ValueError(
+        "No sample of the cohort has features, so the run has nothing to train on: "
+        f"{listed or 'the feature source serves no sample'}.{advice}"
     )
 
 

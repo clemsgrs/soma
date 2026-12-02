@@ -965,15 +965,19 @@ def _check_source(
     from, and why it serves no features for each of ``ids`` it does not serve. A source
     that serves any of ``ids`` must serve features as wide as the bundles of ``infos``
     (those to predict) were trained on and, with ``check``, the features they were trained
-    on (:func:`_check_features`)."""
+    on (:func:`_check_features`). So must a source given as ``source=`` that serves none.
+    One rebuilt from the bundles' recipe that serves none (no sample to predict has tiles)
+    is not checked: it was extracted under the bundles' cache key, and nothing was encoded
+    whose identity could differ from theirs."""
     from soma.pipeline.layout import feature_cache_record, source_identity
 
     feature_source = source_identity(source)
     _guard_source(output_dir, feature_source)
     reasons = _unserved(source, ids)
-    if any(sid not in reasons for sid in ids):
+    serves = any(sid not in reasons for sid in ids)
+    if serves:
         _check_feature_dim(source, infos)
-    if check and infos:
+    if check and infos and (serves or "features" not in plan):
         _check_features(infos, feature_source, feature_cache_record(source), plan)
     return feature_source, reasons
 

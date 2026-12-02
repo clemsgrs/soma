@@ -71,6 +71,7 @@ from soma.extract.reporters import (
 from soma.extract.slide_aggregation_spawn import spawn_slide_aggregation_workers
 from soma.extract.cache._types import PACKED_FILENAME
 from soma.extract.cache.keys import _jsonable
+from soma.extract.process_list import _mark_samples_empty
 from soma.data import CachedSetSource, ImageManifest
 from soma.extract.preprocessing.supplied_coordinates import stage_supplied_coordinates
 from soma.extract.slide2vec_adapter import (
@@ -525,6 +526,10 @@ class _PooledFeatureExtractor:
                         num_gpus=effective_num_gpus,
                         hierarchical=is_hierarchical,
                     )
+                    # slide2vec embeds the slides with tiles only, and lists the others tbp.
+                    _mark_samples_empty(
+                        feature_dir / "process_list.csv", _empty_sample_ids_from_loaded_tilings(loaded_tilings)
+                    )
                     store = CachedSetSource(feature_dir)
                 else:
                     cache_root = resolve_cache_root(
@@ -628,15 +633,18 @@ class _PooledFeatureExtractor:
                     feature_rank = int(rank_value)
                     feature_dim = int(dim_value)
                     break
+        feature_kind: str | None = None
         if feature_rank is None or feature_dim is None:
             summary = _feature_summary_from_sidecar(feature_root)
-            if summary is None:
+            if summary is None and _non_empty_loaded_tilings(loaded_tilings):
                 raise ValueError(
                     "Could not determine feature rank and dimensionality from the current "
                     "manifest or artifact sidecars"
                 )
-            feature_rank, feature_dim = summary
-        feature_kind = _feature_kind_from_rank(feature_rank)
+            # No slide has tiles: nothing was embedded, so the rank and dimension are unknown.
+            feature_rank, feature_dim = summary if summary is not None else (None, None)
+        if feature_rank is not None:
+            feature_kind = _feature_kind_from_rank(feature_rank)
 
         rows = []
         for loaded in loaded_tilings:

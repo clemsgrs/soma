@@ -58,9 +58,10 @@ Samples without features
 ------------------------
 
 A slide whose tiling kept no tile has no features, so the model cannot predict
-it. The feature manifest records it as ``empty``. Neither has a sample of any
-other status but ``success``, such as an extraction ``error``. A run never
-invents a prediction for such a sample:
+it. The feature manifest records it as ``empty``. With a patient-level encoder,
+a patient has no features when none of its slides kept a tile. Neither has a
+sample of any other status but ``success``, such as an extraction ``error``. A
+run never invents a prediction for such a sample:
 
 - In the train split, the sample is left out of training, and the fold's log
   line counts it. The policy below does not apply to train samples.
@@ -80,6 +81,9 @@ invents a prediction for such a sample:
   run-summary panel shows the coverage of the splits in the run summary, and
   ``soma leaderboard`` shows that of the split it ranks on (see
   :ref:`the summary keys <summary-keys>`).
+- When no sample of the cohort has features, the run has nothing to train on.
+  It stops after feature extraction, whatever the policy, and the error names
+  each sample with its reason, such as ``no tiles``.
 
 Next to the predictions of each test split, a slide, patient or tile run writes
 ``not_predicted_<split>.parquet``: one row per sample the model could not
