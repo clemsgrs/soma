@@ -164,8 +164,9 @@ def predict_cohort(
             patient-level bundle also needs ``patient_id``. To rebuild the features, the
             rows to predict also need ``image_path``, as in a run's records, and the other
             columns the bundles' extraction read: ``mask_path`` when its segmentation is
-            ``precomputed_mask`` (under another method the masks are not read, with a
-            warning), ``coordinates_path`` when the run was given each slide's tiles.
+            ``precomputed_mask`` or its masks are an annotation vocabulary (else the masks
+            are not read, with a warning), ``coordinates_path`` when the run was given each
+            slide's tiles.
         source: The features of the samples, extracted as the bundles' were, such as
             ``soma.data.CachedSetSource("runs/.../features")``. Then ``features`` and
             ``extraction`` are refused.
@@ -1055,11 +1056,16 @@ def _images(plan: Mapping[str, Any], ids: Sequence[str], *, unit: str) -> ImageM
     """The rows of ``cohort.records`` the features of ``ids`` are extracted from (the
     slides of each patient, for a patient-level bundle), once they give what the bundles'
     recipe read: each slide's tile coordinates when the run was given them, else none, and
-    each slide's tissue mask when the recipe's segmentation is ``precomputed_mask``. Under
-    another method :func:`soma.extract` reads no mask, so a ``mask_path`` is left as given.
-    The records may not be the ROI table an annotation-sampled extraction wrote."""
+    each slide's mask when the recipe's segmentation is ``precomputed_mask`` or its masks
+    are an annotation vocabulary (each ``mask_path`` is then the annotation raster). Else
+    :func:`soma.extract` reads no mask, so a ``mask_path`` is left as given. The records
+    may not be the ROI table an annotation-sampled extraction wrote."""
+    import slide2vec
+
+    from soma.config import hydrate
     from soma.data import ImageManifest
     from soma.data.validation import read_manifest_csv
+    from soma.extract.preprocessing import is_annotation_sampling
     from soma.pipeline.build import check_not_roi_table
 
     records = plan["cohort"]["records"]
@@ -1083,16 +1089,24 @@ def _images(plan: Mapping[str, Any], ids: Sequence[str], *, unit: str) -> ImageM
             "supplied_coordinates: false). Drop the coordinates_path column to tile the slides as "
             "the bundles' were."
         )
-    segmentation = plan["extraction"].get("segmentation") or {}
-    if not supplied and unit != "tile" and segmentation.get("method") == "precomputed_mask":
-        bare = [entry.sample_id for entry in images if entry.mask_path is None]
-        if bare:
-            raise ValueError(
-                "the bundles' features were extracted from the tiles each slide's tissue mask "
-                "covers (their recipe records the segmentation precomputed_mask), but "
-                f"{len(bare)} slide(s) to predict have no mask_path: {bare[:20]}. Add their "
-                f"mask_path to {records}."
-            )
+    if supplied or unit == "tile":
+        return images
+    extraction = hydrate(slide2vec.PreprocessingConfig, dict(plan["extraction"]), "extraction")
+    if is_annotation_sampling(extraction.masks):
+        read = (
+            "the tiles each slide's annotation raster selects (their recipe records an annotation "
+            "vocabulary in extraction.masks, which reads each mask_path as that raster)"
+        )
+    elif extraction.segmentation.method == "precomputed_mask":
+        read = "the tiles each slide's tissue mask covers (their recipe records the segmentation precomputed_mask)"
+    else:
+        return images
+    bare = [entry.sample_id for entry in images if entry.mask_path is None]
+    if bare:
+        raise ValueError(
+            f"the bundles' features were extracted from {read}, but {len(bare)} slide(s) to "
+            f"predict have no mask_path: {bare[:20]}. Add their mask_path to {records}."
+        )
     return images
 
 

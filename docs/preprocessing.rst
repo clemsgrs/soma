@@ -166,7 +166,7 @@ with these masks. The cohort file does not: with a method other than
      - What soma does with ``mask_path``
    * - ``precomputed_mask``
      - Tiles each slide with its mask. Every slide needs a ``mask_path``. A slide
-       without one is refused before anything is written, and the error names it.
+       without one is refused before any slide is tiled, and the error names it.
    * - ``otsu``, ``hsv``, ``threshold``, ``sam2``
      - Segments each slide itself and does not read the masks. When some slides
        have a ``mask_path``, one warning per extraction says how many.

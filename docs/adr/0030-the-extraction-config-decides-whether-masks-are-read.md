@@ -12,10 +12,10 @@ hs2p tiles a slide with its mask whenever the slide has a `mask_path`, whatever 
 
 ## Decisions
 
-- **The method decides.** Under `precomputed_mask`, every slide must have a `mask_path`. A slide without one is refused before any file is written, and the error names it. Under another method, soma removes `mask_path` from the rows it hands to hs2p.
+- **The method decides.** Under `precomputed_mask`, every slide must have a `mask_path`. A slide without one is refused before any slide is tiled, and the error names it. Under another method, soma removes `mask_path` from the rows it hands to hs2p.
 - **One warning for masks that are not read.** When the method is not `precomputed_mask` and some slides have a `mask_path`, soma warns once per extraction. The warning gives the number of such slides, and says that `precomputed_mask` tiles with them.
 - **The cache keys follow what is read.** A slide's `mask_path` is part of its tiling and feature cache keys only under `precomputed_mask`. Under another method, a slide has the same keys with or without a mask.
-- **The recipe records the configured method.** A set-shape bundle's feature recipe holds the method of the config. `soma predict` takes it from the recipe: a `precomputed_mask` recipe needs a mask on every slide to predict, and another recipe predicts slides with or without one.
+- **The recipe records the configured method.** A set-shape bundle's feature recipe holds the method of the config. `soma predict` takes it from the recipe: a `precomputed_mask` recipe, or one with an annotation vocabulary, needs a mask on every slide to predict, and another recipe predicts slides with or without one.
 - **Other readers of `mask_path` keep their rules.** Annotation sampling reads each `mask_path` as the annotation raster, whatever the method. With supplied tile coordinates soma tiles nothing, so no mask is read, none is required, and none is warned about. Tile-level extraction never tiles. Whole-slide prediction reads `mask_path` with `predict.restrict_to_mask`.
 - **No migration.** Old recipes are read as they are, with no marker. `compute_cache_key` loses its `has_precomputed_masks` flag: the key holds the method that the extraction names.
 

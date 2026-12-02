@@ -86,6 +86,7 @@ def cached_extract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pyte
         extraction=extraction(
             SPACING_UM,
             32,
+            method="precomputed_mask",
             seg_downsample=16,
             masks=tissue_masks(0.5),
             filter=FilterConfig(ref_tile_size=32, a_t=1),

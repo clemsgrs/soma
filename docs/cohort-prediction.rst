@@ -89,9 +89,10 @@ Relative paths resolve against the working directory. The keys:
    * - ``cohort.records``
      - The samples: a CSV with ``sample_id`` and ``image_path``, and the
        columns the run's extraction read: ``mask_path`` when its segmentation
-       method is ``precomputed_mask``, ``coordinates_path`` when the run was
-       given each slide's tiles. With another segmentation method, the masks
-       are not read, and a warning says how many slides have one (see
+       method is ``precomputed_mask`` or its ``masks`` are an annotation
+       vocabulary, ``coordinates_path`` when the run was given each slide's
+       tiles. Otherwise, the masks are not read, and a warning says how many
+       slides have one (see
        :ref:`preprocessing-segmentation-masks`). A patient-level bundle also
        needs ``patient_id``. No target is read. Required.
    * - ``cohort.splits``

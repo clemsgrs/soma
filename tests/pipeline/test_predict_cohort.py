@@ -25,11 +25,13 @@ import yaml
 from torch import nn
 
 import soma
+from soma.config import plain
 from soma.data import CachedSetSource, from_arrays
 from soma.learn import FitResult, MILLearner
 from soma.learn.bundle import record_builder, record_leaf
 from soma.pipeline.build import build_set_model
 from tests.experiment_configs import experiment
+from tests.extraction_configs import annotation_masks
 from tests.whole_slides import (
     blocky,
     feature_recipe,
@@ -727,6 +729,20 @@ def test_a_recipe_tiled_with_masks_needs_a_mask_for_every_slide_to_predict(tmp_p
     records = _slides(tmp_path, ["s0", "s1"], masks=False)
 
     refusal = r"recipe records the segmentation precomputed_mask.*2 slide\(s\) to predict have no mask_path: \['s0', 's1'\]\. Add"
+    with pytest.raises(ValueError, match=refusal):
+        _rebuild(tmp_path, bundle, records)
+    assert not (tmp_path / "out").exists()
+
+
+def test_an_annotation_sampled_recipe_needs_an_annotation_raster_for_every_slide_to_predict(tmp_path):
+    """An annotation vocabulary reads each slide's mask_path as the raster that selects
+    its tiles, whatever the segmentation method."""
+    recipe = feature_recipe()
+    recipe["extraction"]["masks"] = plain(annotation_masks())
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=recipe)
+    records = _slides(tmp_path, ["s0", "s1"], masks=False)
+
+    refusal = r"annotation vocabulary.*2 slide\(s\) to predict have no mask_path: \['s0', 's1'\]\. Add"
     with pytest.raises(ValueError, match=refusal):
         _rebuild(tmp_path, bundle, records)
     assert not (tmp_path / "out").exists()
