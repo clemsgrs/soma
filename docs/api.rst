@@ -392,6 +392,47 @@ test loader.
 
 .. autofunction:: soma.learn.predict_loader
 
+Predict a cohort with a run's bundles
+-------------------------------------
+
+:func:`soma.predict_cohort` does these steps for each bundle of a run, and
+writes the predictions to disk. Give it the run directory, the cohort and the
+features:
+
+.. code-block:: python
+
+   import soma
+
+   predictions = soma.predict_cohort(
+       output_dir="predictions/new-cohort",
+       bundles="runs/.../<run>",  # a run directory, or a list of bundles
+       records="new_cohort.csv",  # a sample_id column is enough
+       # the features of the new samples, extracted as the bundles' were
+       source=soma.data.CachedSetSource("features/"),
+   )
+   predictions["fold_0"].frame
+
+The result maps each bundle's name to its predictions. A bundle's name is its
+directory under ``output_dir``: ``fold_<k>`` for the bundles of a
+cross-validated run.
+
+- Each bundle writes ``predictions.parquet``, in the format a run writes.
+- A sample without features has no row. ``not_predicted.parquet``, beside it,
+  lists such samples with the reason.
+- With ``splits``, ``subset`` and ``fold``, it predicts one split of the
+  cohort. ``fold="bundle"`` gives each bundle the split of its own fold, such
+  as the test samples it held out.
+- A relaunch skips the bundles that are done. So you can run an interrupted
+  call again.
+- The learner is rebuilt as the run built it, so a custom ``predict_step``
+  runs. A learner built by hand that overrides ``predict_step``,
+  ``forward_batch``, ``transfer_batch`` or ``head`` is refused, and so is a
+  learner with parameters of its own, outside its model. Use
+  :func:`soma.learn.predict_loader` and ``soma.predict(learner, loader)`` for
+  them.
+
+.. autofunction:: soma.predict_cohort
+
 Segmentation and detection building blocks
 ------------------------------------------
 

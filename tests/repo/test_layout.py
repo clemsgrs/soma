@@ -20,6 +20,7 @@ VERBS = {
     "fit",
     "predict",
     "predict_slides",
+    "predict_cohort",
     "evaluate",
     "save",
     "load",
@@ -230,6 +231,7 @@ def test_the_root_holds_no_other_public_name_than_its_exports_and_modules():
         ("Evaluation", "soma.evaluation"),
         ("Pipeline", "soma.pipeline"),
         ("predict_slides", "soma.pipeline"),
+        ("predict_cohort", "soma.pipeline"),
         ("PipelineResult", "soma.pipeline"),
     ],
 )

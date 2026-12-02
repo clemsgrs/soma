@@ -607,7 +607,9 @@ def _extraction(given, *, tile_px: int, spacing_um: float, tolerance: float, inf
     return hydrate(slide2vec.PreprocessingConfig, data, "extraction")
 
 
-def _cohort(records, splits, subset, fold) -> dict[str, Any]:
+def _cohort(records, splits, subset, fold, *, samples: str = "slides") -> dict[str, Any]:
+    """The ``cohort`` section of a plan, with absolute paths; ``samples`` names what the
+    records hold in the messages (``"slides"``)."""
     if splits is None:
         given = [name for name, value in (("subset", subset), ("fold", fold)) if value is not None]
         if given:
@@ -618,9 +620,9 @@ def _cohort(records, splits, subset, fold) -> dict[str, Any]:
     subset = "test" if subset is None else str(subset)
     if fold == BUNDLE_FOLD and subset == "train":
         raise ValueError(
-            "cohort.fold: bundle predicts only the slides each bundle held out, but "
+            f"cohort.fold: bundle predicts only the {samples} each bundle held out, but "
             "cohort.subset: train is the split each bundle was trained on. To predict "
-            "training slides, set an explicit cohort.fold."
+            f"training {samples}, set an explicit cohort.fold."
         )
     return {
         "records": str(_absolute(records)),
@@ -650,6 +652,18 @@ def _differences(saved: Any, current: Any, where: str = "") -> list[str]:
             found += _differences(saved.get(key), current.get(key), f"{where}.{key}" if where else str(key))
         return found
     return [] if saved == current else [where]
+
+
+def _guard_not_a_bundle(output_dir: Path) -> None:
+    """Refuse an ``output_dir`` that is a bundle directory: the predictions would replace
+    its ``provenance.json``."""
+    from soma.learn.bundle import MODEL
+
+    if (output_dir / MODEL).is_file():
+        raise ValueError(
+            f"Refusing to predict into {output_dir}: it is a bundle directory (it holds {MODEL}). "
+            "Use another predict.output_dir."
+        )
 
 
 def _guard_plan(output_dir: Path, plan: Mapping[str, Any]) -> None:
@@ -772,9 +786,10 @@ def _subset(fold, subset: str, *, where: str) -> tuple[str, ...]:
     return tuple(subsets[subset])
 
 
-def _bundle_fold(path: Path, folds, splits: str) -> dict[str, Any]:
+def _bundle_fold(path: Path, folds, splits: str, *, samples: str = "slides") -> dict[str, Any]:
     """The fold a bundle records, once its ``fold_assignments`` match that fold of
-    ``splits``: what it held out is what it predicts."""
+    ``splits``: what it held out is what it predicts. ``samples`` names what the records
+    hold in the messages."""
     from soma.learn.bundle import PROVENANCE
 
     provenance = json.loads((path / PROVENANCE).read_text(encoding="utf-8"))
@@ -783,7 +798,7 @@ def _bundle_fold(path: Path, folds, splits: str) -> dict[str, Any]:
         raise ValueError(
             f"bundle {path} records no fold_assignments in its {PROVENANCE}: it was saved "
             "before soma recorded them, or by soma.save with no fold, so cohort.fold: bundle "
-            "cannot check that it predicts the slides it held out. Predict it with one config "
+            f"cannot check that it predicts the {samples} it held out. Predict it with one config "
             "per fold, each with an explicit cohort.fold."
         )
     current = folds[fold].assignments_digest() if 0 <= fold < len(folds) else None
@@ -823,7 +838,7 @@ def _identities(plan: Mapping[str, Any]) -> list[dict[str, str]]:
 
 
 def _guard_bundles(output_dir: Path, identities: Sequence[Mapping[str, Any]]) -> None:
-    """Refuse a launch whose bundles changed since ``output_dir``'s maps were written: the
+    """Refuse a launch whose bundles changed since ``output_dir``'s predictions were written: the
     plan names a bundle by its path, ``provenance.json`` by its digest and, with
     ``cohort.fold: bundle``, by the fold and ``fold_assignments`` it records."""
     try:
@@ -838,7 +853,7 @@ def _guard_bundles(output_dir: Path, identities: Sequence[Mapping[str, Any]]) ->
         if before.get("sha256") is not None and before["sha256"] != identity["sha256"]:
             raise ValueError(
                 f"Refusing to predict into {output_dir}: bundle {identity['path']} changed since "
-                f"its maps were predicted into it (sha256 {before['sha256'][:12]} then, "
+                f"its predictions were written into it (sha256 {before['sha256'][:12]} then, "
                 f"{identity['sha256'][:12]} now). Use another predict.output_dir."
             )
         fold_keys = ("fold", "fold_assignments")
@@ -881,6 +896,7 @@ def _run(plan: dict[str, Any]) -> pd.DataFrame:
                 f"slide(s) have none: {bare}. Add their mask_path to {plan['cohort']['records']}, "
                 "or set predict.restrict_to_mask: false."
             )
+    _guard_not_a_bundle(output_dir)
     _guard_plan(output_dir, plan)
     identities = _identities(plan)
     if folds is not None:
