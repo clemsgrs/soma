@@ -236,6 +236,10 @@ Patient-level encoders
 
 A patient-level encoder gives one vector per patient: set ``cohort.collapse:
 patient_id``. No preset covers patient-level encoders yet, so write the config.
+soma combines the slides of each patient in the feature cache, so a
+patient-level encoder needs the cache on (``features.cache.enabled: true``, the
+default). With the cache off, the extraction is refused before any slide is
+tiled.
 
 Set ``features.extraction.tiling.requested_spacing_um`` explicitly for encoders with multiple
 recommended spacings. For a single recommended spacing, soma can fill it in.

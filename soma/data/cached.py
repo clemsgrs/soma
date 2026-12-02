@@ -31,7 +31,9 @@ class CachedSetSource:
     lists the payloads on disk, minus any the manifest marks as not ``success``
     (``empty``, ``error``, ``tbp`` ...), so a stale payload left beside a failed or
     tissue-less re-extraction is neither covered nor loadable. ``empty_feature_samples``
-    names the slides without tissue.
+    names the slides without tissue. A source that holds no sample has no ``rank`` nor
+    ``feature_dim``: reading either raises an error naming the samples the manifest lists,
+    each with why it has no features.
     """
 
     def __init__(self, feature_dir: Path | str) -> None:
@@ -176,7 +178,7 @@ class CachedSetSource:
         if self._feature_dim is not None:
             return
         if not self._index:
-            raise ValueError("Cannot determine feature_dim: no features found")
+            raise ValueError(self._no_features_message())
         first_path = next(iter(self._index.values()))
         tensor = load_array(first_path)
         if not torch.is_tensor(tensor):
@@ -188,6 +190,23 @@ class CachedSetSource:
             )
         self._rank = int(tensor.ndim)
         self._feature_dim = int(tensor.shape[-1])
+
+    def _no_features_message(self) -> str:
+        """Why a source that holds no sample has no feature dimension (nor rank): the
+        samples its feature manifest lists, by why each has no features."""
+        if not self._sample_statuses:
+            return f"No features found in {self._feature_dir}, so the source has no feature dimension."
+        by_reason: dict[str, list[str]] = {}
+        for sample_id, status in self._sample_statuses.items():
+            if status == "empty":
+                reason = "no tiles"
+            elif status == "success":  # listed, but its payload is not on disk
+                reason = "no payload"
+            else:
+                reason = f"feature status '{status}'"
+            by_reason.setdefault(reason, []).append(sample_id)
+        listing = "; ".join(f"{sorted(ids)} ({reason})" for reason, ids in by_reason.items())
+        return f"No sample of this source has features, so it has no feature dimension: {listing}."
 
     @staticmethod
     def _read_file(path: Path) -> torch.Tensor:

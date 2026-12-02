@@ -37,6 +37,7 @@ from soma.pipeline.build import (
     annotation_sampled,
     build_composite_dense_store,
     build_fold,
+    check_has_features,
     check_unpredicted,
     extraction_options,
     feature_recipe,
@@ -419,6 +420,8 @@ class Pipeline:
                     f"{num_folds} fold(s), indexed from 0."
                 )
         context = self._features(layout.run_dir)
+        if plan.shape == "set":
+            check_has_features(context.source)
         preprocessing = resolve_pipeline_preprocessing(plan)
         dense = None
         if plan.shape == "grid":
@@ -492,7 +495,9 @@ class Pipeline:
         if source is not None:
             # A supplied image source under ``features.kind: live`` is re-encoded by the
             # run's frozen encoder stage, like the one built below; supplied grids are cached.
-            cached_grids = isinstance(source, GridSource)
+            # Only a live run probes the protocol: the check reads the source's properties,
+            # and a set source with no sample raises on its feature dimension.
+            cached_grids = live and isinstance(source, GridSource)
             if live and cached_grids and plan.loaders.augment is not None:
                 raise ValueError(
                     "loaders.augment needs pixels re-encoded by an encoder stage, but the supplied "
