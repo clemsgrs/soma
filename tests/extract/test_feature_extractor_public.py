@@ -1010,3 +1010,26 @@ def test_a_cache_root_inside_a_payload_dir_of_the_run_features_is_refused(
 
     assert sorted(path.relative_to(cache_root) for path in cache_root.rglob("*")) == before
     assert not (tmp_path / "out" / "tiling").exists()
+
+
+def test_a_payload_dir_of_the_run_features_that_holds_another_cache_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache root that another run put inside ``<output_dir>/features/tile_embeddings``
+    would be deleted with that directory by a cached extraction into ``output_dir``, even
+    when this extraction caches under another root. The verb refuses before it tiles, and
+    the other cache keeps every file."""
+    from soma.config import CacheOptions
+
+    other_cache = tmp_path / "out" / "features" / "tile_embeddings" / "cache"
+    images, kwargs = _cached_fake_tiling_extract(tmp_path, monkeypatch, cache_root=other_cache)
+    soma.extract(images, output_dir=tmp_path / "other", **kwargs)
+    before = sorted(path.relative_to(other_cache) for path in other_cache.rglob("*"))
+    assert {path.parts[0] for path in before} >= {"tiling", "tile"}
+
+    kwargs["cache"] = CacheOptions(enabled=True, root_dir=tmp_path / "cache")
+    with pytest.raises(ValueError, match=r"tile_embeddings', .*holds a feature cache.*output_dir"):
+        soma.extract(images, output_dir=tmp_path / "out", **kwargs)
+
+    assert sorted(path.relative_to(other_cache) for path in other_cache.rglob("*")) == before
+    assert not (tmp_path / "out" / "tiling").exists()

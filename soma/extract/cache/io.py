@@ -104,8 +104,13 @@ def resolve_feature_cache_root(
     """Return the cache root of a cached extraction into ``feature_dir``.
 
     That extraction deletes the payload subdirectories of ``feature_dir``
-    (``FEATURE_PAYLOAD_SUBDIRS``), so a cache root at or inside one would be deleted with
-    every entry it holds. Raises ``ValueError`` before any tiling when it is.
+    (``FEATURE_PAYLOAD_SUBDIRS``) and only unlinks a symlinked one, so a cache inside one
+    would be deleted with every entry it holds. Raises ``ValueError`` before any tiling
+    when:
+
+    - the cache root is a payload directory or inside one (it may hold no entry yet);
+    - a payload directory that is not a symlink holds a cache entry (a
+      ``cache_metadata.json`` at any depth): another cache root is there.
     """
     feature_dir = Path(feature_dir)
     cache_root = resolve_cache_root(cache_config, feature_dir=feature_dir, output_root=output_root)
@@ -118,6 +123,17 @@ def resolve_feature_cache_root(
                 f"directory of the run's features. soma deletes that directory when it fills "
                 f"the features from the cache, so the cache would be deleted. Choose another "
                 f"features.cache.root_dir, for example '{default_root}', or another output_dir."
+            )
+        if (
+            not payload_dir.is_symlink()
+            and payload_dir.is_dir()
+            and next(payload_dir.rglob(CACHE_METADATA_NAME), None) is not None
+        ):
+            raise ValueError(
+                f"'{payload_dir}', a payload directory of the run's features, holds a feature "
+                f"cache (a {CACHE_METADATA_NAME} under it). soma deletes that directory when it "
+                f"fills the features from the cache, so that cache would be deleted. Move that "
+                f"cache elsewhere, or choose another output_dir."
             )
     return cache_root
 
