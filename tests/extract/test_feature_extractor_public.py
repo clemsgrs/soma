@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1033,3 +1034,24 @@ def test_a_payload_dir_of_the_run_features_that_holds_another_cache_is_refused(
 
     assert sorted(path.relative_to(other_cache) for path in other_cache.rglob("*")) == before
     assert not (tmp_path / "out" / "tiling").exists()
+
+
+def test_a_feature_dir_that_is_a_cache_entry_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When ``<output_dir>/features`` links to a feature cache entry, a cached extraction
+    into ``output_dir`` would fill the entry as its run-local feature directory and delete
+    its ``tile_embeddings/``, which other runs serve from. The verb refuses before it
+    tiles, and the entry keeps every file."""
+    output_dir = tmp_path / "out"
+    cache_root = output_dir / "cache"
+    images, kwargs = _cached_fake_tiling_extract(tmp_path, monkeypatch, cache_root=cache_root)
+    soma.extract(images, output_dir=output_dir, **kwargs)
+    (entry,) = [path for path in (cache_root / "tile").iterdir() if path.is_dir()]
+    shutil.rmtree(output_dir / "features")
+    (output_dir / "features").symlink_to(entry, target_is_directory=True)
+    before = {path.relative_to(entry): path.read_bytes() for path in entry.rglob("*") if path.is_file()}
+    assert any(path.parts[0] == "tile_embeddings" for path in before)
+
+    with pytest.raises(ValueError, match=r"is a cache entry.*output_dir"):
+        soma.extract(images, output_dir=output_dir, **kwargs)
+
+    assert {path.relative_to(entry): path.read_bytes() for path in entry.rglob("*") if path.is_file()} == before

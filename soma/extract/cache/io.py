@@ -108,12 +108,24 @@ def resolve_feature_cache_root(
     would be deleted with every entry it holds. Raises ``ValueError`` before any tiling
     when:
 
+    - ``feature_dir`` is itself a cache entry (a ``cache_metadata.json`` at its top
+      level), for example through a link: its payloads would be deleted. A cache root at
+      ``feature_dir`` holds its entries deeper and is allowed;
     - the cache root is a payload directory or inside one (it may hold no entry yet);
     - a payload directory that is not a symlink holds a cache entry (a
       ``cache_metadata.json`` at any depth): another cache root is there.
+
+    Callers pass the resolved ``feature_dir``, so a link to it is already followed.
     """
     feature_dir = Path(feature_dir)
     cache_root = resolve_cache_root(cache_config, feature_dir=feature_dir, output_root=output_root)
+    if (feature_dir / CACHE_METADATA_NAME).is_file():
+        raise ValueError(
+            f"'{feature_dir}', the run's feature directory, is a cache entry (it holds a "
+            f"{CACHE_METADATA_NAME}). soma deletes its payload directories when it fills the "
+            f"features from the cache, so the entry would lose its features. Choose another "
+            f"output_dir."
+        )
     for subdir in FEATURE_PAYLOAD_SUBDIRS:
         payload_dir = feature_dir / subdir
         if cache_root.resolve().is_relative_to(payload_dir.resolve()):
