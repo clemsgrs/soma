@@ -2,6 +2,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from hs2p import SegmentationConfig
 from slide2vec import PreprocessingConfig
 
 from soma.extract.preprocessing.hierarchy import derive_preprocessing_for_aggregator
@@ -55,8 +56,9 @@ def held_extraction(extraction: PreprocessingConfig, *, where: str = "extraction
             f"of the records. Remove {named}."
         )
     segmentation = extraction.segmentation
-    if segmentation is None:
-        # Not a section soma can read: left as given, for the caller's checks to report.
+    if not isinstance(segmentation, SegmentationConfig):
+        # Not a section soma can read (null, a word, a number): left as given, for the
+        # caller's checks to report.
         return extraction
     paths = {key: getattr(segmentation, key) for key in SAM2_PATH_KEYS if getattr(segmentation, key) is not None}
     if not paths:

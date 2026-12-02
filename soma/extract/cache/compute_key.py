@@ -17,6 +17,9 @@ Contract (deliberately strict so the function stays a pure transform):
 - The key holds the segmentation method ``preprocessing`` names, as the extraction does:
   the dataset's masks never change it (``precomputed_mask`` is the method that tiles
   with them).
+- ``preprocessing`` is held as :func:`soma.extract` holds it: the SAM2 paths are made
+  absolute against the working directory, and ``read_tiles_from`` /
+  ``read_coordinates_from`` are refused.
 - ``output_variant`` may be ``None``; it falls back to the encoder's registry default via
   :func:`slide2vec.encoders.resolve_encoder_output`.
 """
@@ -34,6 +37,7 @@ from soma.extract.cache.keys import (
     execution_signature,
     preprocessing_signature,
 )
+from soma.extract.preprocessing import held_extraction
 from soma.models.encoders.validation import resolve_preprocessing_config
 
 _SUPPORTED_KINDS = ("tile", "hierarchical", "slide", "patient")
@@ -51,9 +55,10 @@ def resolved_output_variant(encoder_name: str, requested: str | None) -> str:
 
 
 def _resolve(encoder_name: str, preprocessing: PreprocessingConfig) -> PreprocessingConfig:
-    """Return preprocessing with encoder-driven defaults filled in."""
+    """Return preprocessing as ``soma.extract`` holds it (no tile archive, absolute SAM2
+    paths), with encoder-driven defaults filled in."""
     return resolve_preprocessing_config(
-        preprocessing,
+        held_extraction(preprocessing, where="preprocessing"),
         encoder_name=encoder_name,
         model_metadata=encoder_registry.info(encoder_name),
     )
