@@ -16,7 +16,12 @@ import slide2vec.progress as slide2vec_progress
 from slide2vec.artifacts import TileEmbeddingArtifact
 
 from soma._internal.atomic_io import atomic_write_json
-from soma.extract.cache._types import CACHE_METADATA_NAME, MANIFEST_NAME, PROCESS_LIST_NAME
+from soma.extract.cache._types import (
+    CACHE_METADATA_NAME,
+    FEATURE_PAYLOAD_SUBDIRS,
+    MANIFEST_NAME,
+    PROCESS_LIST_NAME,
+)
 from soma.extract.cache.options import CacheOptions
 
 
@@ -90,6 +95,61 @@ def resolve_tiling_cache_root(
     return tiling_cache_root
 
 
+def resolve_feature_cache_root(
+    cache_config: CacheOptions,
+    *,
+    feature_dir: Path | str,
+    output_root: Path | str | None = None,
+) -> Path:
+    """Return the cache root of a cached extraction into ``feature_dir``.
+
+    That extraction deletes the payload subdirectories of ``feature_dir``
+    (``FEATURE_PAYLOAD_SUBDIRS``) and only unlinks a symlinked one, so a cache inside one
+    would be deleted with every entry it holds. Raises ``ValueError`` before any tiling
+    when:
+
+    - ``feature_dir`` is itself a cache entry (a ``cache_metadata.json`` at its top
+      level), for example through a link: its payloads would be deleted. A cache root at
+      ``feature_dir`` holds its entries deeper and is allowed;
+    - the cache root is a payload directory or inside one (it may hold no entry yet);
+    - a payload directory that is not a symlink holds a cache entry (a
+      ``cache_metadata.json`` at any depth): another cache root is there.
+
+    Callers pass the resolved ``feature_dir``, so a link to it is already followed.
+    """
+    feature_dir = Path(feature_dir)
+    cache_root = resolve_cache_root(cache_config, feature_dir=feature_dir, output_root=output_root)
+    if (feature_dir / CACHE_METADATA_NAME).is_file():
+        raise ValueError(
+            f"'{feature_dir}', the run's feature directory, is a cache entry (it holds a "
+            f"{CACHE_METADATA_NAME}). soma deletes its payload directories when it fills the "
+            f"features from the cache, so the entry would lose its features. Choose another "
+            f"output_dir."
+        )
+    for subdir in FEATURE_PAYLOAD_SUBDIRS:
+        payload_dir = feature_dir / subdir
+        if cache_root.resolve().is_relative_to(payload_dir.resolve()):
+            default_root = resolve_cache_root(CacheOptions(), feature_dir=feature_dir, output_root=output_root)
+            raise ValueError(
+                f"The cache root '{cache_root}' is, or is inside, '{payload_dir}', a payload "
+                f"directory of the run's features. soma deletes that directory when it fills "
+                f"the features from the cache, so the cache would be deleted. Choose another "
+                f"features.cache.root_dir, for example '{default_root}', or another output_dir."
+            )
+        if (
+            not payload_dir.is_symlink()
+            and payload_dir.is_dir()
+            and next(payload_dir.rglob(CACHE_METADATA_NAME), None) is not None
+        ):
+            raise ValueError(
+                f"'{payload_dir}', a payload directory of the run's features, holds a feature "
+                f"cache (a {CACHE_METADATA_NAME} under it). soma deletes that directory when it "
+                f"fills the features from the cache, so that cache would be deleted. Move that "
+                f"cache elsewhere, or choose another output_dir."
+            )
+    return cache_root
+
+
 def resolve_feature_payload_dir(path: Path | str) -> Path:
     """Resolve the directory containing feature .pt files.
 
@@ -98,13 +158,7 @@ def resolve_feature_payload_dir(path: Path | str) -> Path:
     image_embeddings/), and plain directories.
     """
     root = Path(path)
-    for subdir in (
-        "patient_embeddings",
-        "slide_embeddings",
-        "hierarchical_embeddings",
-        "tile_embeddings",
-        "image_embeddings",
-    ):
+    for subdir in FEATURE_PAYLOAD_SUBDIRS:
         candidate = root / subdir
         if candidate.is_dir():
             return candidate

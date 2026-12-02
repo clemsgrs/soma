@@ -35,7 +35,7 @@ from soma.extract.cache import (
     record_empty_sample_ids,
     record_feature_dim,
     record_sample_identity_signatures,
-    resolve_cache_root,
+    resolve_feature_cache_root,
     resolve_hierarchical_cache,
     resolve_cache_dtype,
     resolve_patient_cache,
@@ -69,7 +69,7 @@ from soma.extract.reporters import (
     _suppress_logger_noise_ctx,
 )
 from soma.extract.slide_aggregation_spawn import spawn_slide_aggregation_workers
-from soma.extract.cache._types import PACKED_FILENAME
+from soma.extract.cache._types import FEATURE_PAYLOAD_SUBDIRS, PACKED_FILENAME
 from soma.extract.cache.keys import _jsonable
 from soma.data import CachedSetSource, ImageManifest
 from soma.extract.preprocessing.supplied_coordinates import stage_supplied_coordinates
@@ -462,6 +462,11 @@ class _PooledFeatureExtractor:
             self._feature_subpath(feature_dir),
             field="feature_dir",
         )
+        cache_root = (
+            resolve_feature_cache_root(self._cache, feature_dir=feature_dir, output_root=self._output_root)
+            if self._cache.enabled
+            else None
+        )
         feature_dir.mkdir(parents=True, exist_ok=True)
         if tiling_dir is None:
             tiling_dir = feature_dir / "tiling"
@@ -527,11 +532,6 @@ class _PooledFeatureExtractor:
                     )
                     store = CachedSetSource(feature_dir)
                 else:
-                    cache_root = resolve_cache_root(
-                        self._cache,
-                        feature_dir=feature_dir,
-                        output_root=self._output_root,
-                    )
                     if is_hierarchical:
                         store = self._extract_hierarchical_cached(
                             feature_dir=feature_dir,
@@ -789,7 +789,13 @@ class _PooledFeatureExtractor:
         *,
         cache_resolution: FeatureCacheResolution,
     ) -> None:
-        """Keep the run-local feature dir as a lightweight pointer to the shared cache."""
+        """Keep the run-local feature dir as a lightweight pointer to the shared cache.
+
+        Deletes every payload an earlier extraction left there, the artifact
+        subdirectories of an uncached one included: a reader serves a local payload over
+        the cache's, so one left would be served under this cache entry's identity. A
+        symlinked subdirectory is unlinked; what it points to is kept.
+        """
         feature_dir.mkdir(parents=True, exist_ok=True)
         for existing in itertools.chain(
             feature_dir.glob("*.pt"),
@@ -797,6 +803,12 @@ class _PooledFeatureExtractor:
             feature_dir.glob("*.npz"),
         ):
             existing.unlink()
+        for subdir in FEATURE_PAYLOAD_SUBDIRS:
+            path = feature_dir / subdir
+            if path.is_symlink():
+                path.unlink()
+            elif path.is_dir():
+                shutil.rmtree(path)
 
     @staticmethod
     def _filter_tilings_for_ids(
@@ -1843,6 +1855,9 @@ class _PooledFeatureExtractor:
             feature_subpath,
             field="feature_dir",
         )
+        if self._cache.enabled:
+            # extract() checks this too, but only after the tiling below.
+            resolve_feature_cache_root(self._cache, feature_dir=resolved_feature_dir, output_root=self._output_root)
         tiling_dir = resolved_feature_dir.parent / "tiling"
         self.preprocess(tiling_dir=tiling_dir, skip_existing=skip_existing)
         return self.extract(

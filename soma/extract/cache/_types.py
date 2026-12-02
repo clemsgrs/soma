@@ -17,6 +17,15 @@ SCHEMA_VERSION = "v2"
 # per-sample files by ``soma.data.CachedSetSource``. A commit that changes the features
 # of a cache deletes it, so a re-encoded sample is never served from it.
 PACKED_FILENAME = "packed_features.pt"
+# The subdirectories of a features directory that slide2vec writes payloads to. A reader
+# of the directory serves the first one present (``resolve_feature_payload_dir``).
+FEATURE_PAYLOAD_SUBDIRS = (
+    "patient_embeddings",
+    "slide_embeddings",
+    "hierarchical_embeddings",
+    "tile_embeddings",
+    "image_embeddings",
+)
 
 _FEATURE_TYPE_TO_RANK = {
     "tile": 1,

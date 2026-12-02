@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -982,3 +983,75 @@ def test_a_tiling_dir_shared_by_a_cache_root_and_a_run_is_refused(
     assert sorted(path.relative_to(shared_tiling) for path in shared_tiling.rglob("*")) == before
     if planted is not None:
         assert (shared_tiling / planted).read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.parametrize(
+    "root_dir",
+    [
+        pytest.param("out/features/tile_embeddings", id="root-is-a-payload-dir"),
+        pytest.param("out/features/slide_embeddings/cache", id="root-is-inside-a-payload-dir"),
+    ],
+)
+def test_a_cache_root_inside_a_payload_dir_of_the_run_features_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root_dir: str
+) -> None:
+    """A cached extraction deletes the payload directories of its features
+    (``<output_dir>/features/tile_embeddings/`` and the others slide2vec writes), so a
+    cache root at or inside one would be deleted with every entry it holds, other runs'
+    included. The verb refuses before it tiles, and the cache root keeps what was there:
+    here, the entries of a run into another output dir."""
+    cache_root = tmp_path / root_dir
+    images, kwargs = _cached_fake_tiling_extract(tmp_path, monkeypatch, cache_root=cache_root)
+    soma.extract(images, output_dir=tmp_path / "other", **kwargs)
+    before = sorted(path.relative_to(cache_root) for path in cache_root.rglob("*"))
+    assert {path.parts[0] for path in before} >= {"tiling", "tile"}
+
+    with pytest.raises(ValueError, match=r"is, or is inside, .*features\.cache\.root_dir"):
+        soma.extract(images, output_dir=tmp_path / "out", **kwargs)
+
+    assert sorted(path.relative_to(cache_root) for path in cache_root.rglob("*")) == before
+    assert not (tmp_path / "out" / "tiling").exists()
+
+
+def test_a_payload_dir_of_the_run_features_that_holds_another_cache_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache root that another run put inside ``<output_dir>/features/tile_embeddings``
+    would be deleted with that directory by a cached extraction into ``output_dir``, even
+    when this extraction caches under another root. The verb refuses before it tiles, and
+    the other cache keeps every file."""
+    from soma.config import CacheOptions
+
+    other_cache = tmp_path / "out" / "features" / "tile_embeddings" / "cache"
+    images, kwargs = _cached_fake_tiling_extract(tmp_path, monkeypatch, cache_root=other_cache)
+    soma.extract(images, output_dir=tmp_path / "other", **kwargs)
+    before = sorted(path.relative_to(other_cache) for path in other_cache.rglob("*"))
+    assert {path.parts[0] for path in before} >= {"tiling", "tile"}
+
+    kwargs["cache"] = CacheOptions(enabled=True, root_dir=tmp_path / "cache")
+    with pytest.raises(ValueError, match=r"tile_embeddings', .*holds a feature cache.*output_dir"):
+        soma.extract(images, output_dir=tmp_path / "out", **kwargs)
+
+    assert sorted(path.relative_to(other_cache) for path in other_cache.rglob("*")) == before
+    assert not (tmp_path / "out" / "tiling").exists()
+
+
+def test_a_feature_dir_that_is_a_cache_entry_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When ``<output_dir>/features`` links to a feature cache entry, a cached extraction
+    into ``output_dir`` would fill the entry as its run-local feature directory and delete
+    its ``tile_embeddings/``, which other runs serve from. The verb refuses before it
+    tiles, and the entry keeps every file."""
+    output_dir = tmp_path / "out"
+    cache_root = output_dir / "cache"
+    images, kwargs = _cached_fake_tiling_extract(tmp_path, monkeypatch, cache_root=cache_root)
+    soma.extract(images, output_dir=output_dir, **kwargs)
+    (entry,) = [path for path in (cache_root / "tile").iterdir() if path.is_dir()]
+    shutil.rmtree(output_dir / "features")
+    (output_dir / "features").symlink_to(entry, target_is_directory=True)
+    before = {path.relative_to(entry): path.read_bytes() for path in entry.rglob("*") if path.is_file()}
+    assert any(path.parts[0] == "tile_embeddings" for path in before)
+
+    with pytest.raises(ValueError, match=r"is a cache entry.*output_dir"):
+        soma.extract(images, output_dir=output_dir, **kwargs)
+
+    assert {path.relative_to(entry): path.read_bytes() for path in entry.rglob("*") if path.is_file()} == before
