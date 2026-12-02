@@ -269,6 +269,32 @@ def test_a_cached_extraction_serves_the_cache_entry_over_what_an_uncached_one_le
             assert torch.equal(source.load(sample_id), features), sample_id
 
 
+def test_a_cached_extraction_unlinks_a_symlinked_payload_dir_and_keeps_what_it_points_to(tmp_path, cohort):
+    """The ``tile_embeddings/`` an uncached extraction wrote into ``out`` was moved and
+    linked back. The cached extraction into ``out`` removes the link, not the files behind
+    it, and serves the cache entry's features."""
+    slides = _dataset(cohort, tmp_path, "slides", SLIDES[:2])
+    other_slides = _dataset(
+        cohort, tmp_path, "other", SLIDES[:2], images={"slide00": "slide02", "slide01": "slide03"}
+    )
+    _extract(other_slides, tmp_path, "out", cache=False)
+    payload_dir = tmp_path / "out" / "features" / "tile_embeddings"
+    moved = tmp_path / "moved"
+    payload_dir.rename(moved)
+    payload_dir.symlink_to(moved, target_is_directory=True)
+    kept = sorted(path.name for path in moved.iterdir())
+    assert kept
+
+    served = _extract(slides, tmp_path, "out")
+
+    fresh = _extract(slides, tmp_path, "fresh")
+    for source in (served, CachedSetSource(tmp_path / "out" / "features")):
+        assert sorted(source.sample_ids) == sorted(fresh.sample_ids)
+        for sample_id in fresh.sample_ids:
+            assert torch.equal(source.load(sample_id), fresh.load(sample_id)), sample_id
+    assert sorted(path.name for path in moved.iterdir()) == kept
+
+
 def _fail_after_the_first_call(patch: pytest.MonkeyPatch, encoder: str, method: str) -> None:
     cls = encoder_registry.require(encoder)
     original = getattr(cls, method)

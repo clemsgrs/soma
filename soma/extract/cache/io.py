@@ -95,6 +95,33 @@ def resolve_tiling_cache_root(
     return tiling_cache_root
 
 
+def resolve_feature_cache_root(
+    cache_config: CacheOptions,
+    *,
+    feature_dir: Path | str,
+    output_root: Path | str | None = None,
+) -> Path:
+    """Return the cache root of a cached extraction into ``feature_dir``.
+
+    That extraction deletes the payload subdirectories of ``feature_dir``
+    (``FEATURE_PAYLOAD_SUBDIRS``), so a cache root at or inside one would be deleted with
+    every entry it holds. Raises ``ValueError`` before any tiling when it is.
+    """
+    feature_dir = Path(feature_dir)
+    cache_root = resolve_cache_root(cache_config, feature_dir=feature_dir, output_root=output_root)
+    for subdir in FEATURE_PAYLOAD_SUBDIRS:
+        payload_dir = feature_dir / subdir
+        if cache_root.resolve().is_relative_to(payload_dir.resolve()):
+            default_root = resolve_cache_root(CacheOptions(), feature_dir=feature_dir, output_root=output_root)
+            raise ValueError(
+                f"The cache root '{cache_root}' is, or is inside, '{payload_dir}', a payload "
+                f"directory of the run's features. soma deletes that directory when it fills "
+                f"the features from the cache, so the cache would be deleted. Choose another "
+                f"features.cache.root_dir, for example '{default_root}', or another output_dir."
+            )
+    return cache_root
+
+
 def resolve_feature_payload_dir(path: Path | str) -> Path:
     """Resolve the directory containing feature .pt files.
 

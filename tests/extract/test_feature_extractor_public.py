@@ -982,3 +982,31 @@ def test_a_tiling_dir_shared_by_a_cache_root_and_a_run_is_refused(
     assert sorted(path.relative_to(shared_tiling) for path in shared_tiling.rglob("*")) == before
     if planted is not None:
         assert (shared_tiling / planted).read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.parametrize(
+    "root_dir",
+    [
+        pytest.param("out/features/tile_embeddings", id="root-is-a-payload-dir"),
+        pytest.param("out/features/slide_embeddings/cache", id="root-is-inside-a-payload-dir"),
+    ],
+)
+def test_a_cache_root_inside_a_payload_dir_of_the_run_features_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root_dir: str
+) -> None:
+    """A cached extraction deletes the payload directories of its features
+    (``<output_dir>/features/tile_embeddings/`` and the others slide2vec writes), so a
+    cache root at or inside one would be deleted with every entry it holds, other runs'
+    included. The verb refuses before it tiles, and the cache root keeps what was there:
+    here, the entries of a run into another output dir."""
+    cache_root = tmp_path / root_dir
+    images, kwargs = _cached_fake_tiling_extract(tmp_path, monkeypatch, cache_root=cache_root)
+    soma.extract(images, output_dir=tmp_path / "other", **kwargs)
+    before = sorted(path.relative_to(cache_root) for path in cache_root.rglob("*"))
+    assert {path.parts[0] for path in before} >= {"tiling", "tile"}
+
+    with pytest.raises(ValueError, match=r"is, or is inside, .*features\.cache\.root_dir"):
+        soma.extract(images, output_dir=tmp_path / "out", **kwargs)
+
+    assert sorted(path.relative_to(cache_root) for path in cache_root.rglob("*")) == before
+    assert not (tmp_path / "out" / "tiling").exists()

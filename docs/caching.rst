@@ -44,6 +44,9 @@ reuses it.
 
 A cache root and a run's output directory must be different directories, because
 both hold a ``tiling/`` directory. soma refuses a run that would mix them.
+It also refuses a cache root at or inside a payload directory of the run's
+features, such as ``<output_dir>/features/tile_embeddings``, because a cached
+extraction deletes those directories.
 
 Cache reuse rules
 -----------------
