@@ -298,9 +298,20 @@ bundle predicted its own fold: pass that fold with ``--fold``.
 
 - The metrics are the ones the bundle records (the run's
   ``evaluation.metrics``). ``--metrics`` names others.
-- soma reads the bundle's unit and metrics from the bundle itself, which it
-  finds through the ``provenance.json`` of the output. The bundle must still be
-  at the path that ``provenance.json`` records.
+- The targets are read from the cohort columns the run read. The bundle
+  records them as ``targets`` (see :ref:`model-bundle`): a run whose head
+  read ``label`` from the column ``grade`` (``targets: {label: grade}``) is
+  scored against ``grade``. ``--targets KEY=COLUMN`` reads a key from another
+  column, and keeps the recorded column of the other keys. Repeat it for each
+  key. A key that is not a target of the predictions is refused.
+- A bundle written before soma recorded the columns, or saved by hand with
+  :func:`soma.save`, records none. Its targets are read from the columns
+  named as the keys (``label``, ``value``, or ``time`` and ``event``). When
+  the cohort has no such column, the error says to give it with
+  ``--targets``.
+- soma reads the bundle's unit, metrics and target columns from the bundle
+  itself, which it finds through the ``provenance.json`` of the output. The
+  bundle must still be at the path that ``provenance.json`` records.
 - ``--splits``, ``--split``, ``--fold`` and ``--subgroups`` work as for a
   predictions parquet (see :doc:`cli`).
 - A patient-level bundle is scored with one target per patient. Pass the same
@@ -364,3 +375,5 @@ the predictions and the cohort's targets to :func:`soma.evaluate`:
    evaluation = soma.evaluate(predictions["fold_0"], cohort.targets("test", fold=0), unpredicted="exclude")
 
 For a patient-level bundle, score against ``cohort.collapse("patient_id").targets(...)``.
+When the run read its targets from other columns, pass the mapping that the
+bundle's ``preprocessing.json`` records as ``targets``.

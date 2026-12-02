@@ -920,6 +920,141 @@ def test_evaluate_names_targets_the_bundle_was_not_asked_to_predict(tmp_path: Pa
     )
 
 
+def _hand_saved_prediction(tmp_path: Path, columns: dict[str, list[int]]) -> tuple[Path, list[str]]:
+    """A slide-level bundle saved by hand, so it records no target columns, predicted over
+    the test split of eight samples; ``dataset.csv`` holds ``columns``. Returns the
+    bundle's directory of the output and the evaluate arguments after it."""
+    import torch
+
+    import soma
+    from soma.data import from_arrays
+    from soma.learn import FitResult, MILLearner
+    from soma.learn.bundle import record_leaf
+    from soma.pipeline.build import build_set_model
+
+    sample_ids = [f"s{k}" for k in range(8)]
+    records = tmp_path / "dataset.csv"
+    pd.DataFrame({"sample_id": sample_ids, **columns}).to_csv(records, index=False)
+    splits_csv = tmp_path / "splits.csv"
+    pd.DataFrame({"sample_id": sample_ids, "split": "test"}).to_csv(splits_csv, index=False)
+    torch.manual_seed(0)
+    model = build_set_model(
+        kind="embedding", feature_dim=3, head={"name": "binary_classification", "params": {"num_classes": 2}}
+    )
+    fit = FitResult(record_leaf(MILLearner(model), "mil", {}), pd.DataFrame(), 0, ("loss", 0.0), None, 0)
+    preprocessing = {"shape": "set", "unit": "slide", "task_family": "classification", "feature_dim": 3}
+    bundle = soma.save(fit, tmp_path / "run" / "bundle", preprocessing=preprocessing)
+    soma.predict_cohort(
+        output_dir=tmp_path / "out",
+        bundles=bundle,
+        records=records,
+        splits=splits_csv,
+        source=from_arrays({sample_id: torch.randn(3) for sample_id in sample_ids}),
+        devices=["cpu"],
+    )
+    return tmp_path / "out" / "run", ["--cohort", str(records), "--splits", str(splits_csv)]
+
+
+def test_evaluate_scores_a_bundle_that_records_no_target_columns_against_the_columns_named_as_its_keys(
+    tmp_path: Path,
+):
+    """A bundle saved by hand records no target columns: its ``label`` is read from the
+    column ``label``, not from ``grade``, as ``soma.evaluate`` scores it against
+    ``Cohort.from_csv(..., targets=["label"])``."""
+    import soma
+    from soma.cli import main
+    from soma.evaluation import Predictions
+
+    label = [0, 1, 0, 1, 1, 0, 0, 1]
+    bundle_dir, args = _hand_saved_prediction(tmp_path, {"label": label, "grade": [1 - y for y in label]})
+    out = tmp_path / "evaluation.json"
+
+    main(["evaluate", str(bundle_dir), *args, "--out", str(out)])
+
+    predictions = Predictions.from_parquet(bundle_dir / "predictions.parquet")
+    expected = {}
+    for column in ("label", "grade"):
+        cohort = soma.Cohort.from_csv(tmp_path / "dataset.csv", tmp_path / "splits.csv", targets={"label": column})
+        expected[column] = soma.evaluate(predictions, cohort.targets("test")).metrics
+    assert expected["label"] != expected["grade"]
+    assert json.loads(out.read_text())["metrics"] == expected["label"]
+
+
+def test_evaluate_names_targets_when_a_bundle_that_records_no_target_columns_finds_no_column(
+    tmp_path: Path, capsys
+):
+    """The cohort holds the labels in ``grade`` only, and the bundle records no target
+    columns: the refusal names the missing column and ``--targets``."""
+    from soma.cli import main
+
+    bundle_dir, args = _hand_saved_prediction(tmp_path, {"grade": [0, 1, 0, 1, 1, 0, 0, 1]})
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["evaluate", str(bundle_dir), *args])
+
+    assert exit_info.value.code == 2
+    error = capsys.readouterr().err
+    assert "has no column 'label' for the target 'label'" in error
+    assert "give it with --targets label=COLUMN" in error
+
+
+def test_evaluate_refuses_a_subgroup_named_as_a_target_read_from_another_column(tmp_path: Path, capsys):
+    """``label`` is read from ``grade`` and the cohort also has a ``label`` column: grouping
+    by ``label`` would group by the target read from ``grade``, so it is refused."""
+    from soma.cli import main
+
+    cohort = tmp_path / "dataset.csv"
+    ids = [f"s{k}" for k in range(4)]
+    pd.DataFrame({"sample_id": ids, "label": [0, 0, 1, 1], "grade": [0, 1, 0, 1]}).to_csv(cohort, index=False)
+    predictions = tmp_path / "predictions.parquet"
+    pd.DataFrame(
+        {"sample_id": ids, "prob_0": [0.8, 0.3, 0.6, 0.1], "prob_1": [0.2, 0.7, 0.4, 0.9], "predicted_label": [0, 1, 0, 1]}
+    ).to_parquet(predictions, index=False)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["evaluate", str(predictions), "--cohort", str(cohort), "--targets", "label=grade", "--subgroups", "label"])
+
+    assert exit_info.value.code == 2
+    error = capsys.readouterr().err
+    assert "--subgroups 'label' is also a target, read from the column 'grade'" in error
+    assert "would group by the target read from 'grade', not by the cohort's 'label' column" in error
+
+
+@pytest.mark.parametrize("given", ["value", "value="], ids=["no-column", "empty-column"])
+def test_evaluate_refuses_a_target_option_without_a_column(tmp_path: Path, capsys, given):
+    """``--targets`` names a key and a column."""
+    from soma.cli import main
+
+    dataset_csv, _ = _zero_padded_cohort(tmp_path / "cohort")
+    predictions = tmp_path / "set.parquet"
+    ids = ["001", "002", "003", "004"]
+    pd.DataFrame({"sample_id": ids, "predicted_value": [0.0, 1.0, 2.0, 3.0]}).to_parquet(predictions, index=False)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["evaluate", str(predictions), "--cohort", str(dataset_csv), "--targets", given])
+
+    assert exit_info.value.code == 2
+    assert f"--targets takes KEY=COLUMN, such as label=grade; got {given!r}" in capsys.readouterr().err
+
+
+def test_evaluate_refuses_target_columns_for_points(tmp_path: Path, capsys):
+    """Points are scored against the annotation files of the cohort, not its target columns."""
+    from soma.cli import main
+    from soma.evaluation import PointPredictions
+
+    dataset_csv, _ = _zero_padded_cohort(tmp_path / "cohort")
+    ids = ["001", "002", "003", "004"]
+    frame = pd.DataFrame([(sample_id, 2, 3, 0, 0.9) for sample_id in ids], columns=["sample_id", "x", "y", "class", "score"])
+    predictions = tmp_path / "points.parquet"
+    PointPredictions(frame, classes=["cell"], sample_ids=ids, match_distance_px=2.0).to_parquet(predictions)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["evaluate", str(predictions), "--cohort", str(dataset_csv), "--targets", "label=grade"])
+
+    assert exit_info.value.code == 2
+    assert "--targets only applies to set-shape predictions" in capsys.readouterr().err
+
+
 # --- predict ---
 
 

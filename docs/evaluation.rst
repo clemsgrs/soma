@@ -46,7 +46,9 @@ coverage below 1 means the metrics leave samples out, so two evaluations with
 different coverage may not score the same samples.
 
 ``soma evaluate`` does the same from the command line, with ``--unpredicted``
-(see :doc:`cli`), without a run directory.
+(see :doc:`cli`), without a run directory. ``--targets KEY=COLUMN`` reads a
+target from a column with another name, as the head's ``targets`` param does
+in a run.
 
 ``predict`` writes side artefacts through callbacks (see :ref:`custom-callbacks`):
 ``soma.evaluation.heatmaps.SaveAttention(dir)`` writes each bag's normalised tile
