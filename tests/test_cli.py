@@ -981,6 +981,28 @@ def test_evaluate_names_targets_when_a_bundle_that_records_no_target_columns_fin
     assert "give it with --targets label=COLUMN" in error
 
 
+def test_evaluate_refuses_a_subgroup_named_as_a_target_read_from_another_column(tmp_path: Path, capsys):
+    """``label`` is read from ``grade`` and the cohort also has a ``label`` column: grouping
+    by ``label`` would group by the target read from ``grade``, so it is refused."""
+    from soma.cli import main
+
+    cohort = tmp_path / "dataset.csv"
+    ids = [f"s{k}" for k in range(4)]
+    pd.DataFrame({"sample_id": ids, "label": [0, 0, 1, 1], "grade": [0, 1, 0, 1]}).to_csv(cohort, index=False)
+    predictions = tmp_path / "predictions.parquet"
+    pd.DataFrame(
+        {"sample_id": ids, "prob_0": [0.8, 0.3, 0.6, 0.1], "prob_1": [0.2, 0.7, 0.4, 0.9], "predicted_label": [0, 1, 0, 1]}
+    ).to_parquet(predictions, index=False)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["evaluate", str(predictions), "--cohort", str(cohort), "--targets", "label=grade", "--subgroups", "label"])
+
+    assert exit_info.value.code == 2
+    error = capsys.readouterr().err
+    assert "--subgroups 'label' is also a target, read from the column 'grade'" in error
+    assert "would group by the target read from 'grade', not by the cohort's 'label' column" in error
+
+
 @pytest.mark.parametrize("given", ["value", "value="], ids=["no-column", "empty-column"])
 def test_evaluate_refuses_a_target_option_without_a_column(tmp_path: Path, capsys, given):
     """``--targets`` names a key and a column."""

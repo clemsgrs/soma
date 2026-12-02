@@ -1012,7 +1012,9 @@ def _evaluation_targets(
     A multi-output regression's ``value_<k>`` predictions read the same-named cohort
     columns; any other noun reads its family's target keys. Each key is read from the
     column ``--targets`` gives, else from the one the bundle records
-    (``recorded_columns``), else from the column named as the key. For the predictions
+    (``recorded_columns``), else from the column named as the key. A ``--subgroups``
+    column named as a key read from another column is refused: the breakdown would group
+    by that target, not by the column. For the predictions
     of a patient-level bundle (``unit`` ``patient``), the cohort's samples are collapsed
     to their patients, and the splits with them.
     """
@@ -1026,7 +1028,15 @@ def _evaluation_targets(
 
     keys = _output_columns(predictions) or list(family_target_keys(predictions.task_family))
     columns = _target_columns(args, keys, recorded_columns or {})
-    collapse = "patient_id" if unit == PATIENT_UNIT else "sample_id"
+    for name in args.subgroups or ():
+        if columns.get(name, name) != name:
+            raise ValueError(
+                f"--subgroups {name!r} is also a target, read from the column {columns[name]!r}: "
+                f"the breakdown would group by the target read from {columns[name]!r}, not by the "
+                f"cohort's {name!r} column. Drop {name!r} from --subgroups, or group by a copy of "
+                "the column under another name."
+            )
+    collapse ="patient_id" if unit == PATIENT_UNIT else "sample_id"
     if args.splits is not None:
         cohort = Cohort.from_csv(args.cohort, args.splits, targets=columns, allow_missing_test=True)
         return cohort.collapse(collapse).targets(args.split or "test", fold=args.fold or 0)
