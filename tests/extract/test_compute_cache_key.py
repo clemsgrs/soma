@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import inspect
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import slide2vec
@@ -118,6 +119,35 @@ def test_compute_cache_key_slide_prism_matches_soma_resolver():
         output_variant=slide_ov,
     )
     assert helper_key == reference_key
+
+
+@pytest.mark.parametrize(
+    ("kind", "encoder_name"),
+    [("tile", "virchow"), ("slide", "prism"), ("patient", "moozy")],
+)
+def test_a_relative_sam2_path_gets_the_key_of_its_absolute_path(tmp_path, monkeypatch, kind, encoder_name):
+    """``soma.extract`` keys the SAM2 paths absolute, against the working directory. The
+    helper predicts the key it writes."""
+    monkeypatch.chdir(tmp_path)
+
+    def key(checkpoint: Path, config: Path) -> str:
+        preprocessing = extraction(0.5, 224, tiling_fields=_ASAP)
+        segmentation = replace(preprocessing.segmentation, sam2_checkpoint_path=checkpoint, sam2_config_path=config)
+        return compute_cache_key(
+            kind=kind, encoder_name=encoder_name, preprocessing=replace(preprocessing, segmentation=segmentation)
+        )
+
+    root = tmp_path.resolve()
+    relative = key(Path("sam2/model.pt"), Path("sam2/config.yaml"))
+    assert relative == key(root / "sam2" / "model.pt", root / "sam2" / "config.yaml")
+    assert relative != key(root / "other" / "model.pt", root / "sam2" / "config.yaml")
+
+
+def test_compute_cache_key_refuses_a_tile_archive():
+    with pytest.raises(ValueError, match=r"preprocessing\.read_coordinates_from is refused"):
+        compute_cache_key(
+            kind="tile", encoder_name="virchow", preprocessing=extraction(read_coordinates_from=Path("coordinates"))
+        )
 
 
 def test_compute_cache_key_rejects_unknown_kind():

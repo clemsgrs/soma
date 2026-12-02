@@ -149,7 +149,8 @@ working directory. The keys:
      - How the slides are tiled and read: the ``tiling``, ``segmentation``,
        ``filter`` and ``masks`` keys of the ``features.extraction`` schema of
        :doc:`preprocessing`, with the rules below. Prediction ignores its other
-       keys. Optional.
+       keys, but refuses ``read_tiles_from`` and ``read_coordinates_from``
+       (see :ref:`preprocessing-archives-and-paths`). Optional.
    * - ``extraction.tiling.requested_tile_size_px``,
        ``extraction.tiling.requested_spacing_um``
      - Taken from the bundles. Leave them out: another value is refused.

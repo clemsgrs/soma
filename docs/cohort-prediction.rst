@@ -60,6 +60,18 @@ extracted again. All bundles must record the same recipe. A bundle that
 records none is refused: predict it in Python with a feature source (see
 :ref:`cohort-python`).
 
+Two kinds of recipe come from an older soma:
+
+- A recipe that reads tiles or tile coordinates from archives
+  (``read_tiles_from`` or ``read_coordinates_from``) is refused, because soma
+  no longer reads such archives (see :ref:`preprocessing-archives-and-paths`).
+  Predict the bundle in Python with a feature source.
+- A recipe that holds a relative SAM2 path is read from the directory that
+  ``soma predict`` is launched from, with a warning that names the path. The
+  cache keys now hold the absolute path, so the run's features are not
+  reused, and the feature check (see :ref:`cohort-feature-check`) refuses the
+  new features for a bundle that records the identity of its features.
+
 Relative paths resolve against the working directory. The keys:
 
 .. list-table::

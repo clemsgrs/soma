@@ -614,6 +614,23 @@ def test_a_recipe_without_its_precision_is_refused_without_a_source(tmp_path, ex
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize("setting", ["read_tiles_from", "read_coordinates_from"])
+def test_a_recipe_that_read_tile_or_coordinate_archives_is_refused_without_a_source(tmp_path, setting):
+    """An older soma passed the archives to slide2vec unchecked: the recipe does not say
+    which tiles the bundle's features were made from."""
+    recipe = feature_recipe()
+    recipe["extraction"][setting] = str(tmp_path / "archives")
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=recipe)
+
+    refusal = (
+        rf"(?s)run/bundle'\] record a feature recipe whose extraction sets {setting}: an older soma "
+        r"wrote them.*soma\.predict_cohort\(\.\.\., source=\.\.\.\)"
+    )
+    with pytest.raises(ValueError, match=refusal):
+        _rebuild(tmp_path, bundle, _slides(tmp_path, masks=False))
+    assert not (tmp_path / "out").exists()
+
+
 def test_bundles_that_record_different_feature_recipes_are_refused(tmp_path):
     other = feature_recipe()
     other["extraction"]["tiling"]["requested_spacing_um"] = 0.25
@@ -678,9 +695,12 @@ def test_a_features_section_that_is_not_a_mapping_is_refused(tmp_path, features,
     [
         ({"tiling": {"backend": "openslide", "overlap": 0.5}}, r"extraction\.tiling\.overlap"),
         ({"segmentation": {"method": "hsv"}}, r"extraction\.segmentation\.method"),
+        ({"segmentation": None}, r"extraction\.segmentation"),
+        ({"segmentation": "otsu"}, r"extraction\.segmentation"),
+        ({"segmentation": 3}, r"extraction\.segmentation"),
         ({"masks": {"min_coverage": {"tissue": 0.1}}}, r"extraction\.masks\.min_coverage\.tissue"),
     ],
-    ids=["overlap", "segmentation", "coverage"],
+    ids=["overlap", "segmentation", "no segmentation", "segmentation as a word", "segmentation as a number", "coverage"],
 )
 def test_an_extraction_key_other_than_the_slide_reader_is_refused(tmp_path, extraction, named):
     bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=feature_recipe())
@@ -689,6 +709,28 @@ def test_an_extraction_key_other_than_the_slide_reader_is_refused(tmp_path, extr
     with pytest.raises(ValueError, match=refusal):
         _rebuild(tmp_path, bundle, _slides(tmp_path), extraction=extraction)
     assert not (tmp_path / "out").exists()
+
+
+def test_a_recipe_with_a_relative_sam2_path_predicts_with_a_warning_that_names_it(tmp_path, monkeypatch):
+    """An older soma recorded the SAM2 paths as given. The path is read from the launch
+    directory, as that soma read it, and the plan holds it absolute. (The recipe segments
+    with Otsu, so SAM2 does not run.)"""
+    recipe = feature_recipe()
+    recipe["extraction"]["segmentation"]["sam2_checkpoint_path"] = "sam2/model.pt"
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=recipe)
+    records = _slides(tmp_path, masks=False)
+    monkeypatch.chdir(tmp_path)
+
+    older = (
+        r"(?s)run/bundle'\] were saved by an older soma, which recorded "
+        r"extraction\.segmentation\.sam2_checkpoint_path as 'sam2/model\.pt'.*from the launch directory"
+    )
+    with pytest.warns(UserWarning, match=older):
+        predicted = _rebuild(tmp_path, bundle, records)
+
+    assert list(predicted["run"].frame["sample_id"]) == ["s0", "s1"]
+    segmentation = yaml.safe_load((tmp_path / "out" / "plan.yaml").read_text())["extraction"]["segmentation"]
+    assert segmentation["sam2_checkpoint_path"] == str(tmp_path.resolve() / "sam2" / "model.pt")
 
 
 def test_a_slide_reader_is_refused_for_bundles_trained_on_images_read_whole(tmp_path):

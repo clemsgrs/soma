@@ -96,6 +96,23 @@ def test_run_invalid_config_content_exits(tmp_path: Path, capsys):
     assert code != 0
 
 
+@pytest.mark.parametrize("setting", ["read_tiles_from", "read_coordinates_from"])
+def test_run_refuses_a_config_that_reads_tile_or_coordinate_archives(tmp_path: Path, capsys, setting):
+    """Nothing checks an archive of tiles or tile coordinates against its slide: the tiling
+    cache and the coordinates_path column replace them."""
+    config_path = _make_valid_config(tmp_path)
+    payload = yaml.safe_load(config_path.read_text())
+    payload["features"]["extraction"][setting] = str(tmp_path / "archives")
+    config_path.write_text(yaml.safe_dump(payload))
+
+    code, err = _exit_code(["run", str(config_path)], capsys)
+
+    assert code != 0
+    assert f"features.extraction.{setting} is refused" in err
+    assert "soma's tiling cache replaces read_coordinates_from" in err
+    assert "coordinates_path column" in err
+
+
 # --- --feature-dir ---
 
 
@@ -1044,6 +1061,27 @@ def test_predict_prints_an_error_without_notes_on_one_line(tmp_path: Path, capsy
     config.write_text(yaml.safe_dump({"predict": {}}))
 
     assert _refused_predict(config, capsys) == "Error: predict.output_dir is required\n"
+
+
+@pytest.mark.parametrize("setting", ["read_tiles_from", "read_coordinates_from"])
+@pytest.mark.parametrize("shape", ["set", "grid"])
+def test_predict_refuses_a_config_that_reads_tile_or_coordinate_archives(tmp_path: Path, capsys, shape, setting):
+    from tests.whole_slides import feature_recipe, save_bundle, save_set_bundle
+
+    if shape == "set":
+        bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=feature_recipe())
+    else:
+        bundle = save_bundle(tmp_path / "seg" / "bundle")
+    config = _predict_config(tmp_path, [bundle])
+    payload = yaml.safe_load(config.read_text())
+    config.write_text(yaml.safe_dump({**payload, "extraction": {setting: str(tmp_path / "archives")}}))
+
+    error = _refused_predict(config, capsys)
+
+    assert f"extraction.{setting} is refused" in error
+    assert "soma's tiling cache replaces read_coordinates_from" in error
+    assert "coordinates_path column" in error
+    assert not (tmp_path / "out").exists()
 
 
 # --- Help / no-args ---

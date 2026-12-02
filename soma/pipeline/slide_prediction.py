@@ -64,6 +64,7 @@ import yaml
 
 from soma._internal.atomic_io import atomic_write_bytes, atomic_write_text
 from soma.config import hydrate, plain
+from soma.extract.preprocessing import held_extraction
 
 logger = logging.getLogger(__name__)
 
@@ -91,8 +92,6 @@ BUNDLE_TILING_KEYS = ("requested_tile_size_px", "requested_spacing_um")
 SPLITS = ("slides", "tiles")
 #: The task families soma predict writes a prediction for, one file kind each.
 FAMILIES = ("segmentation", "detection")
-#: The ``extraction.segmentation`` paths, stored absolute in the plan.
-SAM2_PATH_KEYS = ("sam2_checkpoint_path", "sam2_config_path")
 _DEFAULT_PIXEL_MAPPING = {"background": [0], "tissue": [1]}
 
 
@@ -124,7 +123,8 @@ def predict_slides(
     ``num_workers``, ``devices`` and ``split`` are the ``predict`` section, ``records``,
     ``splits``, ``subset`` and ``fold`` the ``cohort`` section, and ``extraction`` the
     ``extraction`` section (a mapping, or a ``slide2vec.PreprocessingConfig``). Relative
-    paths resolve against the working directory.
+    paths resolve against the working directory. ``extraction`` may not set
+    ``read_tiles_from`` or ``read_coordinates_from``.
 
     ``bundles`` are segmentation or detection bundles (:func:`soma.save`), all of one
     family, that agree on tile size and read spacing, or one run directory, which stands
@@ -623,16 +623,10 @@ def _extraction(given, *, tile_px: int, spacing_um: float, tolerance: float, inf
         "requested_spacing_um": spacing_um,
         "grid": "slide",
     }
-    segmentation = data.get("segmentation")
-    if isinstance(segmentation, Mapping):
-        data["segmentation"] = {
-            **segmentation,
-            **{key: _absolute(segmentation[key]) for key in SAM2_PATH_KEYS if segmentation.get(key) is not None},
-        }
     masks = data.get("masks")
     if isinstance(masks, Mapping) and masks.get("pixel_mapping") is None:
         data["masks"] = {**masks, "pixel_mapping": dict(_DEFAULT_PIXEL_MAPPING)}
-    return hydrate(slide2vec.PreprocessingConfig, data, "extraction")
+    return held_extraction(hydrate(slide2vec.PreprocessingConfig, data, "extraction"))
 
 
 def _cohort(records, splits, subset, fold, *, samples: str = "slides") -> dict[str, Any]:

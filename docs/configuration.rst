@@ -49,6 +49,12 @@ Only ``cohort`` is required. A field left out keeps its default;
 ``examples/reference.yaml`` spells every section at its defaults (see the
 :doc:`CLI reference <cli>`).
 
+``features.extraction`` holds two settings that soma refuses:
+``read_tiles_from`` and ``read_coordinates_from``. Leave them ``null``. Its SAM2
+paths (``segmentation.sam2_checkpoint_path`` and ``sam2_config_path``) are
+stored absolute: a relative path is read from the directory that soma is
+launched from. See :ref:`preprocessing-archives-and-paths`.
+
 Components
 ----------
 

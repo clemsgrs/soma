@@ -63,6 +63,7 @@ import yaml
 from soma._internal.atomic_io import atomic_write_text
 from soma._internal.main_module import launch_name
 from soma.config import plain
+from soma.extract.preprocessing import ARCHIVE_SETTINGS, SAM2_PATH_KEYS
 from soma.pipeline.slide_prediction import (
     BUNDLE_FOLD,
     COHORT_KEYS,
@@ -153,7 +154,10 @@ def predict_cohort(
     the cache and the execution of the extraction, ``extraction`` the slide reader. A
     bundle that records no recipe (its run was handed its features, it was saved with
     :func:`soma.save`, or an older soma wrote it) is refused: give its features as
-    ``source``. The model pass runs on one device.
+    ``source``. So is a recipe that an older soma wrote with ``read_tiles_from`` or
+    ``read_coordinates_from``, which soma refuses now. A recipe that an older soma wrote
+    with a relative SAM2 path is read from the working directory, with a warning that
+    names the path. The model pass runs on one device.
 
     Args:
         output_dir: Where to write the predictions. It is created if needed.
@@ -244,10 +248,12 @@ def predict_cohort(
             an ``output_dir`` written with another plan, other bundles, another feature
             source or other samples, and features that are not the ones a bundle was
             trained on (the feature check). Without ``source``: a bundle that records no
-            feature recipe or one without its precision (an older soma wrote it), bundles
-            that record different ones, a ``features`` or ``extraction`` key the bundles
-            decide, set to another value than theirs, and records that do not give what
-            the recipe reads (``mask_path``, ``coordinates_path``).
+            feature recipe, one without its precision or one that reads tile archives
+            (an older soma wrote it), bundles that record different ones, a ``features``
+            or ``extraction`` key the bundles decide, set to another value than theirs, an
+            ``extraction`` that sets ``read_tiles_from`` or ``read_coordinates_from``, and
+            records that do not give what the recipe reads (``mask_path``,
+            ``coordinates_path``).
     """
     plan, infos = _resolve(
         output_dir=output_dir,
@@ -430,6 +436,21 @@ def _recipe(infos: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "with this soma, or predict them in Python with soma.predict_cohort(..., source=...), "
             "the features extracted as theirs were."
         )
+    archived: dict[str, list[str]] = {}
+    for info in infos:
+        extraction = info["recipe"].get("extraction") or {}
+        names = [name for name in ARCHIVE_SETTINGS if extraction.get(name)]
+        if names:
+            archived[info["path"]] = names
+    if archived:
+        settings = " and ".join(sorted({name for names in archived.values() for name in names}))
+        raise ValueError(
+            f"bundle(s) {list(archived)} record a feature recipe whose extraction sets {settings}: an "
+            "older soma wrote them, and read the tiles or tile coordinates that another extraction "
+            "stored in archives, without a check. soma reads no such archives now, so soma predict "
+            "cannot rebuild their features. Predict them in Python with "
+            "soma.predict_cohort(..., source=...), the features extracted as theirs were."
+        )
     first = infos[0]["recipe"]
     differing = sorted({key for info in infos[1:] for key in _differences(first, info["recipe"])})
     if differing:
@@ -438,6 +459,23 @@ def _recipe(infos: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "the bundles of one prediction must record one feature recipe, but theirs differ in "
             f"{', '.join(f'features.{key}' for key in differing)} ({listing}). Predict the bundles "
             "of each recipe in a call of their own."
+        )
+    segmentation = (first.get("extraction") or {}).get("segmentation") or {}
+    relative = {
+        key: segmentation[key]
+        for key in SAM2_PATH_KEYS
+        if segmentation.get(key) is not None and not Path(segmentation[key]).expanduser().is_absolute()
+    }
+    if relative:
+        named = " and ".join(f"extraction.segmentation.{key} as {str(path)!r}" for key, path in relative.items())
+        paths = "This path is" if len(relative) == 1 else "These paths are"
+        warnings.warn(
+            f"bundle(s) {[info['path'] for info in infos]} were saved by an older soma, which recorded "
+            f"{named}, relative to the directory it was launched from. {paths} read from the launch "
+            f"directory, {str(Path.cwd())!r}. soma now keys features with the absolute path, so the "
+            "run's cached features are not reused, and the feature check refuses the new features for "
+            "a bundle that records the identity of its run's features.",
+            stacklevel=4,
         )
     return dict(first)
 
@@ -522,6 +560,7 @@ def _extraction(recorded: Mapping[str, Any], given: Any) -> dict[str, Any]:
     import slide2vec
 
     from soma.config import hydrate
+    from soma.extract.preprocessing import held_extraction
 
     data = copy.deepcopy(plain(given)) if given is not None else {}
     if not isinstance(data, dict):
@@ -536,8 +575,10 @@ def _extraction(recorded: Mapping[str, Any], given: Any) -> dict[str, Any]:
             data["tiling"] = tiling
         else:
             del data["tiling"]
-    expected = plain(hydrate(slide2vec.PreprocessingConfig, dict(recorded), "extraction"))
-    asked = plain(hydrate(slide2vec.PreprocessingConfig, _overlay(recorded, data), "extraction"))
+    # Both are held as a config would be: an older recipe's relative SAM2 paths are read from
+    # the launch directory, as the plan.yaml that replays this prediction holds them.
+    asked = plain(held_extraction(hydrate(slide2vec.PreprocessingConfig, _overlay(recorded, data), "extraction")))
+    expected = plain(held_extraction(hydrate(slide2vec.PreprocessingConfig, dict(recorded), "extraction")))
     differing = _differences(expected, asked)
     if differing:
         named = ", ".join(f"extraction.{key}" for key in differing)

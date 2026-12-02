@@ -131,6 +131,36 @@ other settings, opt in on the encoder:
 Pre-cropped classification images (a tile-level run) instead use the
 encoder's shipped image transform, including its resizing and cropping.
 
+.. _preprocessing-archives-and-paths:
+
+Tile archives and SAM2 paths
+----------------------------
+
+slide2vec's ``read_tiles_from`` and ``read_coordinates_from`` read the tiles or
+the tile coordinates that another extraction stored in archives. Nothing checks
+that an archive belongs to its slide, so soma refuses both, wherever the
+extraction is given: in a run config, to :func:`soma.extract`, or in a
+``soma predict`` config. Use these instead:
+
+- soma's tiling cache replaces ``read_coordinates_from``: a run reuses the
+  tiling of an earlier run with the same settings (see :doc:`caching`);
+- to give your own tile coordinates, name the hs2p tiling artifact of each
+  slide in the ``coordinates_path`` column (see
+  :ref:`preprocessing-supplied-coordinates`).
+
+soma stores ``segmentation.sam2_checkpoint_path`` and
+``segmentation.sam2_config_path`` as absolute paths. When a config loads, a
+relative path is made absolute against the directory that soma is launched
+from. The plan, the feature recipe of a bundle and the cache keys then hold the
+absolute path. So a run has the same cache keys whether its config gives the
+paths relative or absolute. A cache key holds the path, not the content of the
+file: if you write another checkpoint to the same path, delete the caches made
+with the old one.
+
+Caches made by an older soma with a relative SAM2 path are not reused. A bundle
+whose feature recipe holds a relative SAM2 path predicts with a warning (see
+:ref:`cohort-predict`).
+
 Coarser source spacing
 ----------------------
 
