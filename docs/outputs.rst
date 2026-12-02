@@ -226,6 +226,8 @@ holds ``type``, the dotted path of the source class. When the source reads a
 soma feature cache, it also copies the cache entry's ``cache_metadata.json``:
 ``cache_key``, ``artifact_kind``, ``encoder_name``, ``feature_type``, ``dtype``
 and ``feature_identity`` (``{slide2vec_version, identity}``). It records no path.
+``soma predict`` compares it with the features it predicts from (see
+:ref:`cohort-feature-check`).
 
 :func:`soma.load` rebuilds the model in eval mode and returns a
 :class:`soma.ModelBundle` with ``model``, ``preprocessing``, ``provenance``,
@@ -377,7 +379,8 @@ Whole-slide prediction outputs
 ------------------------------
 
 ``soma predict`` (see :doc:`whole-slide-inference`) writes a prediction
-directory, not a run directory:
+directory, not a run directory. This section covers segmentation and detection
+bundles; for the other bundles, see :ref:`cohort-outputs`.
 
 .. code-block:: text
 

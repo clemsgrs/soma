@@ -337,6 +337,15 @@ def _sidecar_identity(sidecar_path: Path) -> dict[str, Any] | None:
     return identity if isinstance(identity, dict) else None
 
 
+def identity_differences(recorded: dict[str, Any], current: dict[str, Any]) -> list[tuple[str, Any, Any]]:
+    """``(dotted field, recorded, current)`` for each leaf where two recorded feature
+    identities differ, each field under ``feature_identity``. Both encoder code blocks are
+    read as the launch names them (:func:`_launch_code`), as a cache hit compares them."""
+    return list(
+        _leaf_differences(FEATURE_IDENTITY_METADATA_KEY, _launch_identity(recorded), _launch_identity(current))
+    )
+
+
 def _leaf_differences(field: str, recorded: Any, current: Any) -> Iterator[tuple[str, Any, Any]]:
     """Yield ``(dotted field, recorded, current)`` for each differing leaf of a field."""
     if isinstance(recorded, dict) and isinstance(current, dict):

@@ -171,7 +171,8 @@ def build_cli_rst() -> str:
            joined by ``sample_id``; no run directory is needed. ``PREDICTIONS``
            is a predictions parquet, a points parquet (detection), a
            label-map directory (segmentation), or a ``soma predict`` output
-           (whole-slide segmentation or detection). A predictions parquet is scored
+           (whole-slide segmentation or detection, or one bundle directory of
+           set-shape bundles). A predictions parquet is scored
            against the cohort's target columns, points against the files in its
            ``points_path`` column, and label maps against the class-index masks
            in its ``label_mask_path`` column. A ``soma predict`` output with one
@@ -197,19 +198,25 @@ def build_cli_rst() -> str:
            ``--mask-backend`` are refused for predictions that read no slide
            or mask, ``--num-workers`` for predictions other than the label maps
            of a ``soma predict`` output, and ``--threshold`` for predictions
-           without points. ``--splits``
+           without points. A bundle directory of a ``soma predict`` output of
+           set-shape bundles (``<output_dir>/<bundle>``) is scored as its
+           ``predictions.parquet``, one bundle per call, with the metrics the
+           bundle records by default. ``--splits``
            selects one split (default ``test``) of one fold (default ``0``);
            without it every row of the cohort is a target. Every prediction
-           needs a target. A target without a prediction (a predictions
-           parquet only) follows ``--unpredicted``: ``error`` (default) refuses
-           to score and names the samples, ``exclude`` scores the predicted
-           samples only. The metrics hold ``num_samples``, ``num_predicted``
-           and ``coverage`` either way. ``--metrics`` takes
+           needs a target. A target without a prediction (set-shape
+           predictions only) follows ``--unpredicted``: ``error`` (default)
+           refuses to score and names the samples (for a bundle directory,
+           with the reasons its ``not_predicted.parquet`` gives), ``exclude``
+           scores the predicted samples only. The metrics hold
+           ``num_samples``, ``num_predicted`` and ``coverage`` either way.
+           ``--metrics`` takes
            metric names or dotted import paths (default: the task family's
            defaults); ``--subgroups`` names metadata columns to break the
            metrics down by. The metrics table is printed; ``--out`` also writes
            the evaluation as JSON. See :doc:`evaluation`, and
-           :doc:`whole-slide-inference` for ``soma predict`` outputs.
+           :doc:`whole-slide-inference` and :doc:`cohort-prediction` for
+           ``soma predict`` outputs.
 
         ``soma predict CONFIG``
            Predict a cohort with trained bundles, all of one shape. The
@@ -248,8 +255,9 @@ def build_cli_rst() -> str:
 
            Set-shape bundles: the config has four sections: ``predict``
            (``output_dir``, ``bundles``, ``batch_size``, ``num_workers``,
-           ``devices``: one device), ``cohort`` (as above), ``features``
-           (``cache`` and ``execution``, the schemas of a run config) and
+           ``devices``: one device, and ``on_dtype_mismatch``), ``cohort``
+           (as above), ``features`` (``cache`` and ``execution``, the
+           schemas of a run config) and
            ``extraction`` (``tiling.backend`` only). ``ensemble: true`` is
            refused, and so is any value of ``stitch``, ``restrict_to_mask``
            and ``split`` but their default. The features of the samples to
@@ -265,14 +273,22 @@ def build_cli_rst() -> str:
            ``mask_path`` of each slide when the run tiled with masks, and not
            give one to every slide when it did not. They must give the
            ``coordinates_path`` of each slide when the run was given tile
-           coordinates. Each bundle writes
+           coordinates. Before a bundle predicts, the identity of the
+           features (their cache key, artifact kind, encoder name, feature
+           type, dtype and slide2vec feature identity block) must be the one
+           the bundle records; a difference is refused and each differing
+           field named. ``on_dtype_mismatch: warn`` predicts from features
+           stored at another dtype, with a warning (default ``error``). The
+           slide reader is part of the cache key, so another reader than the
+           run's is refused. Each bundle writes
            ``<output_dir>/<bundle>/predictions.parquet``, one row per
            predicted sample in the format a run writes, and
            ``not_predicted.parquet``, the samples without features and why.
            ``plan.yaml`` spells out the recipe, and replays as above: a bundle
            is done when its ``predictions.parquet`` exists, and the extraction
            resumes through the cache. The same in Python, also from features
-           extracted elsewhere: :func:`soma.predict_cohort`.
+           extracted elsewhere: :func:`soma.predict_cohort`. See
+           :doc:`cohort-prediction`.
 
         ``soma compact-index OUTPUT_ROOT``
            Compact ``indexes/runs.csv`` to the latest row per run. Readers

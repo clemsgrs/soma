@@ -541,6 +541,7 @@ def test_sidebar_uses_clickable_parent_pages_with_collapsible_children() -> None
         "training",
         "evaluation",
         "whole-slide-inference",
+        "cohort-prediction",
         "extending",
         "benchmarking",
         "reference",
@@ -884,6 +885,25 @@ def test_the_whole_slide_inference_example_config_resolves_and_the_page_names_ev
         assert {key: plan["extraction"][part][key] for key in body} == body, part
     tiling = plan["extraction"]["tiling"]
     assert (tiling["requested_tile_size_px"], tiling["requested_spacing_um"], tiling["grid"]) == (TILE, SPACING_UM, "slide")
+
+
+def test_the_cohort_prediction_example_config_parses_and_the_page_names_every_key() -> None:
+    """``cohort-prediction.rst`` prints a ``soma predict`` config of set-shape bundles that
+    sets every key of the predict and cohort sections and parses as written. The page names
+    every key of the two sections, as ``predict.<key>`` and ``cohort.<key>``."""
+    from soma.pipeline.cohort_prediction import PREDICT_KEYS, cohort_prediction_kwargs
+    from soma.pipeline.slide_prediction import COHORT_KEYS
+
+    page = (Path(__file__).resolve().parents[2] / "docs" / "cohort-prediction.rst").read_text(encoding="utf-8")
+    config = yaml.safe_load(_captioned_block(page, "predict.yaml"))
+
+    sections = {"predict": PREDICT_KEYS, "cohort": COHORT_KEYS}
+    assert {name: sorted(config[name]) for name in sections} == {name: sorted(keys) for name, keys in sections.items()}
+    kwargs = cohort_prediction_kwargs(config)
+    assert kwargs["on_dtype_mismatch"] == "error"
+    assert kwargs["features"] == config["features"]
+    named = [f"{name}.{key}" for name, keys in sections.items() for key in keys]
+    assert [name for name in named if f"``{name}``" not in page] == []
 
 
 def test_the_custom_aggregator_example_runs_as_written(monkeypatch) -> None:

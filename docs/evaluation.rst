@@ -318,7 +318,9 @@ that value.
 ``soma evaluate`` also scores the label TIFFs and points files that
 ``soma predict`` writes over whole slides. See :doc:`whole-slide-inference`
 for the rules: pixels that were not predicted, ignore masks, thresholds, and
-why slide scores are not comparable to a run's test metrics.
+why slide scores are not comparable to a run's test metrics. For the other
+bundles, ``soma evaluate`` scores one bundle's directory of a ``soma predict``
+output; see :ref:`cohort-score`.
 
 Reference
 ---------

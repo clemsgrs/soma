@@ -1004,11 +1004,13 @@ def _build_prepare_croma_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _evaluation_targets(args: argparse.Namespace, predictions):
+def _evaluation_targets(args: argparse.Namespace, predictions, *, unit: str | None = None):
     """The cohort targets ``soma evaluate`` scores against: one split, or every row.
 
     A multi-output regression's ``value_<k>`` predictions read the same-named cohort
-    columns; any other noun reads its family's target keys.
+    columns; any other noun reads its family's target keys. For the predictions of a
+    patient-level bundle (``unit`` ``patient``), the cohort's samples are collapsed to
+    their patients, and the splits with them.
     """
     import pandas as pd
 
@@ -1016,11 +1018,13 @@ def _evaluation_targets(args: argparse.Namespace, predictions):
     from soma.data.validation import read_manifest_csv
     from soma.evaluation.predictions import family_target_keys
     from soma.evaluation.scoring import _output_columns
+    from soma.pipeline.cohort_prediction import PATIENT_UNIT
 
     keys = _output_columns(predictions) or list(family_target_keys(predictions.task_family))
+    collapse = "patient_id" if unit == PATIENT_UNIT else "sample_id"
     if args.splits is not None:
         cohort = Cohort.from_csv(args.cohort, args.splits, targets=keys, allow_missing_test=True)
-        return cohort.targets(args.split or "test", fold=args.fold or 0)
+        return cohort.collapse(collapse).targets(args.split or "test", fold=args.fold or 0)
     if args.split is not None or args.fold is not None:
         raise ValueError("--split and --fold select from --splits; pass a splits CSV")
     records = read_manifest_csv(args.cohort)
@@ -1028,17 +1032,28 @@ def _evaluation_targets(args: argparse.Namespace, predictions):
     cohort = Cohort.from_frames(
         records, unsplit, targets=keys, sidecar_dir=Path(args.cohort).parent
     )
-    return cohort.targets("test")
+    return cohort.collapse(collapse).targets("test")
 
 
 def _read_predictions(path: str, *, mask_backend: str | None = None, num_workers: int | None = None):
     """A label-map directory, a ``soma predict`` output (whole-slide label maps or points),
-    a points parquet, or a set-shape predictions parquet. ``mask_backend`` reads the
-    ignore masks of whole-slide points; ``num_workers`` scores whole-slide label maps."""
+    a bundle directory of a ``soma predict`` output of set-shape bundles, a points parquet,
+    or a set-shape predictions parquet. ``mask_backend`` reads the ignore masks of
+    whole-slide points; ``num_workers`` scores whole-slide label maps."""
     from soma.evaluation import LabelMapPredictions, PointPredictions, Predictions, SlideLabelMaps, SlidePoints
+    from soma.pipeline.cohort_prediction import PREDICTIONS_FILENAME
 
     location = Path(path)
     if location.is_dir():
+        if _set_bundle_output(location) is not None:
+            return Predictions.from_parquet(location / PREDICTIONS_FILENAME)
+        bundles = sorted(child.name for child in location.iterdir() if _set_bundle_output(child) is not None)
+        if bundles:
+            raise ValueError(
+                f"{path} is a soma predict output of set-shape bundles, one directory each "
+                f"({bundles}): score one bundle per call, such as soma evaluate "
+                f"{location / bundles[0]} --cohort ..."
+            )
         index = location / "index.parquet"
         if index.is_file() and _soma_kind(index) == "label_maps":
             return LabelMapPredictions.load(location)
@@ -1048,6 +1063,77 @@ def _read_predictions(path: str, *, mask_backend: str | None = None, num_workers
     if _soma_kind(location) == "points":
         return PointPredictions.from_parquet(location)
     return Predictions.from_parquet(location)
+
+
+def _set_bundle_output(location: Path) -> Path | None:
+    """``location``, resolved, when it is one bundle's directory of a ``soma predict``
+    output of set-shape bundles: it holds ``predictions.parquet`` and
+    ``not_predicted.parquet``."""
+    from soma.pipeline.cohort_prediction import NOT_PREDICTED_FILENAME, PREDICTIONS_FILENAME
+
+    names = (PREDICTIONS_FILENAME, NOT_PREDICTED_FILENAME)
+    return location.resolve() if location.is_dir() and all((location / name).is_file() for name in names) else None
+
+
+def _recorded_preprocessing(output: Path) -> dict:
+    """The ``preprocessing.json`` of the bundle a ``soma predict`` bundle directory was
+    predicted with, found through the output's ``provenance.json``: it records the
+    bundle's unit and metrics."""
+    import json as _json
+
+    from soma.learn.bundle import PREPROCESSING
+    from soma.pipeline.slide_prediction import PROVENANCE_FILENAME
+
+    provenance = output.parent / PROVENANCE_FILENAME
+    try:
+        entries = _json.loads(provenance.read_text(encoding="utf-8"))["bundles"]
+    except (OSError, ValueError, KeyError, TypeError):
+        entries = []
+    paths = [entry.get("path") for entry in entries if isinstance(entry, dict) and entry.get("name") == output.name]
+    if not paths:
+        raise ValueError(
+            f"{provenance} names no bundle {output.name!r}, so soma cannot read the unit and the "
+            "metrics it records"
+        )
+    try:
+        return dict(_json.loads((Path(paths[0]) / PREPROCESSING).read_text(encoding="utf-8")))
+    except (OSError, ValueError) as error:
+        raise ValueError(
+            f"{output} was predicted with the bundle {paths[0]}, whose unit and metrics soma "
+            f"cannot read ({error}); restore the bundle at that path"
+        ) from None
+
+
+def _refuse_not_predicted(output: Path, predictions, targets) -> None:
+    """Refuse targets that a ``soma predict`` bundle directory has no prediction for (under
+    ``--unpredicted error``), naming each with the reason its ``not_predicted.parquet``
+    gives."""
+    import pandas as pd
+
+    from soma.pipeline.cohort_prediction import NOT_PREDICTED_FILENAME
+
+    predicted = set(predictions.frame["sample_id"].astype(str))
+    ids = targets["sample_id"] if "sample_id" in targets.columns else targets.index
+    missing = [str(sid) for sid in ids if str(sid) not in predicted]
+    if not missing:
+        return
+    listed = pd.read_parquet(output / NOT_PREDICTED_FILENAME)
+    reason_of = dict(zip(listed["sample_id"].astype(str), listed["reason"].astype(str)))
+    by_reason: dict[str, list[str]] = {}
+    for sid in missing:
+        by_reason.setdefault(
+            reason_of.get(
+                sid, "not among the samples this bundle was asked to predict; check --splits, --split and --fold"
+            ),
+            [],
+        ).append(sid)
+    listing = ", ".join(f"{ids[:20]}{' ...' if len(ids) > 20 else ''} ({reason})" for reason, ids in by_reason.items())
+    raise ValueError(
+        f"{len(missing)} target(s) have no prediction in {output}: {listing}. Its "
+        f"{NOT_PREDICTED_FILENAME} lists the samples the bundle could not predict, and why. Either "
+        "remove them from the cohort or the splits, or pass --unpredicted exclude to score the "
+        "predicted samples only."
+    )
 
 
 def _predicts_points(location: Path) -> bool:
@@ -1155,14 +1241,19 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         _check_slide_readers(args, predictions)
         if args.threshold is not None:
             predictions = predictions.with_threshold(args.threshold)
+        output = _set_bundle_output(Path(args.predictions))
+        recorded = _recorded_preprocessing(output) if output is not None else {}
         if isinstance(predictions, (LabelMapPredictions, PointPredictions, SlideLabelMaps, SlidePoints)):
             targets = _evaluation_grid_targets(args, predictions)
         else:
-            targets = _evaluation_targets(args, predictions)
+            targets = _evaluation_targets(args, predictions, unit=recorded.get("unit"))
+        metrics = args.metrics or list(recorded.get("metrics") or []) or "default"
+        if output is not None and args.unpredicted == "error":
+            _refuse_not_predicted(output, predictions, targets)
         evaluation = evaluate(
             predictions,
             targets,
-            metrics=args.metrics or "default",
+            metrics=metrics,
             subgroups=args.subgroups or (),
             unpredicted=args.unpredicted,
         )

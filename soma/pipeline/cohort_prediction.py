@@ -9,6 +9,7 @@ vectors, bags of tiles or patients. It takes one keyword per key of a prediction
       batch_size: 1
       num_workers: 0
       devices: [0]                   # one device
+      on_dtype_mismatch: error       # or warn
     cohort:
       records: dataset.csv
       splits: splits.csv             # optional
@@ -22,7 +23,9 @@ vectors, bags of tiles or patients. It takes one keyword per key of a prediction
 
 The features are rebuilt from the feature recipe the bundles record (encoder, extraction,
 spacing policy and precision) through soma's feature cache, as a run extracts them, or
-come from ``source=``, a set source over the cohort's samples (Python only). It writes::
+come from ``source=``, a set source over the cohort's samples (Python only). Either way,
+their identity is checked against the one each bundle records before it predicts. It
+writes::
 
     <output_dir>/
       plan.yaml                 # the resolved call, written first
@@ -36,9 +39,10 @@ come from ``source=``, a set source over the cohort's samples (Python only). It 
 ``extraction``), every path absolute; ``soma predict <output_dir>/plan.yaml`` replays or
 resumes it. A bundle is done when its ``predictions.parquet`` exists. It is written
 atomically, after ``not_predicted.parquet``, so a relaunch skips the bundles already done
-and predicts the others; the extraction resumes through the cache. A relaunch may change
-``devices``, ``num_workers``, ``batch_size`` and ``features.execution`` but its
-precision; any other change is refused.
+and predicts the others; the extraction resumes through the cache. Once
+``provenance.json`` is written (just before the first bundle predicts), a relaunch may
+change ``devices``, ``num_workers``, ``batch_size``, ``on_dtype_mismatch`` and
+``features.execution`` but its precision; any other change is refused.
 """
 
 from __future__ import annotations
@@ -48,6 +52,7 @@ import importlib
 import json
 import logging
 import os
+import shutil
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -90,10 +95,18 @@ EXTRACTION_DIRNAME = "extraction"
 #: Why a sample has no prediction when the source does not serve it and has no feature
 #: manifest row that says why.
 NOT_IN_SOURCE = "not in the source"
-#: Plan keys a relaunch may change. The bundles already done keep their predictions.
-RELAUNCH_KEYS = ("devices", "num_workers", "batch_size")
+#: Plan keys a relaunch may change. The bundles already done keep their predictions; a
+#: relaunch checks the features of the others under its own ``on_dtype_mismatch``.
+RELAUNCH_KEYS = ("devices", "num_workers", "batch_size", "on_dtype_mismatch")
 #: The ``predict`` keys of a set-shape prediction config.
-PREDICT_KEYS = ("output_dir", "bundles", "batch_size", "num_workers", "devices")
+PREDICT_KEYS = ("output_dir", "bundles", "batch_size", "num_workers", "devices", "on_dtype_mismatch")
+#: What ``predict.on_dtype_mismatch`` does with features stored at another dtype than the
+#: ones a bundle was trained on: refuse them, or predict from them with a warning.
+DTYPE_MISMATCH_POLICIES = ("error", "warn")
+#: The fields of a feature source's identity that differ, from a bundle's, when its
+#: features are stored at another dtype: the cache key hashes the dtype, and slide2vec's
+#: identity block records it.
+DTYPE_FIELDS = ("dtype", "feature_identity.feature_dtype")
 #: The ``predict`` keys of whole-slide prediction, each with its default: a set-shape
 #: config may hold them at their default only, and each other value is refused.
 WHOLE_SLIDE_KEYS = {"ensemble": False, "stitch": "pick_one", "restrict_to_mask": False, "split": "slides"}
@@ -124,6 +137,8 @@ def predict_cohort(
     devices: Sequence[str | int] | None = None,
     features: Mapping[str, Any] | None = None,
     extraction: Mapping[str, Any] | None = None,
+    on_dtype_mismatch: str = "error",
+    check_features: bool = True,
 ) -> dict[str, Predictions]:
     """Predict a cohort with set-shape bundles, one predictions parquet per bundle.
 
@@ -175,6 +190,10 @@ def predict_cohort(
             not the one the bundles were trained with (a warning says so). Every other
             key is the bundles' to decide, and is refused unless it holds the value they
             record.
+        on_dtype_mismatch: ``"error"`` or ``"warn"``: what features stored at another
+            dtype than a bundle's do (see below).
+        check_features: ``False`` skips the feature check (see below). A prediction
+            config has no such key.
 
     Returns:
         Each bundle's :class:`~soma.evaluation.Predictions`, by bundle name. The name is
@@ -198,6 +217,22 @@ def predict_cohort(
     the bundle holds the model's weights alone. Predict them with
     ``soma.predict(learner, loader)`` instead.
 
+    Before a bundle predicts, the features are checked: the identity of the source, read
+    from the record of its feature cache, must be the one the bundle's ``provenance.json``
+    records as ``feature_source``. The cache key, the
+    artifact kind, the encoder name, the feature type, the dtype and slide2vec's feature
+    identity block are compared; the slide2vec version that last verified the block is
+    not. A difference is refused, and the message lists each differing field as recorded
+    and current. With ``on_dtype_mismatch="warn"``, features stored at another dtype are
+    predicted from, with a warning, when all that differs follows from the dtype (the
+    dtype, slide2vec's ``feature_dtype`` and the cache key, which hashes the dtype). A
+    source with no identity (it reads no soma feature cache) is refused for a bundle that
+    records one. A bundle that records none (saved with :func:`soma.save`, or its run read
+    features outside a soma cache) is not checked, and one warning names such bundles. A
+    rebuilt source is checked once it is extracted: ``features.cache.dtype`` and the slide
+    reader (``extraction.tiling.backend``) change the cache key, so another value than the
+    run's is refused, the dtype unless ``on_dtype_mismatch="warn"``.
+
     A relaunch into the same ``output_dir`` skips the bundles whose
     ``predictions.parquet`` exists, and returns their predictions as written. When every
     bundle is done, nothing is extracted.
@@ -207,12 +242,13 @@ def predict_cohort(
             dimensions, more than one device, a learner that cannot be rebuilt, a fold
             that does not match ``splits``, an ``output_dir`` that is a bundle directory, or
             an ``output_dir`` written with another plan, other bundles, another feature
-            source or other samples. Without ``source``: a bundle that records no feature
-            recipe or one without its precision (an older soma wrote it), bundles that
-            record different ones, a ``features`` or ``extraction`` key the bundles decide,
-            set to another value than theirs, and records that do not give what the recipe
-            reads (``mask_path``, ``coordinates_path``) or give every slide a ``mask_path``
-            the recipe did not tile with.
+            source or other samples, and features that are not the ones a bundle was
+            trained on (the feature check). Without ``source``: a bundle that records no
+            feature recipe or one without its precision (an older soma wrote it), bundles
+            that record different ones, a ``features`` or ``extraction`` key the bundles
+            decide, set to another value than theirs, and records that do not give what
+            the recipe reads (``mask_path``, ``coordinates_path``) or give every slide a
+            ``mask_path`` the recipe did not tile with.
     """
     plan, infos = _resolve(
         output_dir=output_dir,
@@ -224,11 +260,12 @@ def predict_cohort(
         batch_size=batch_size,
         num_workers=num_workers,
         devices=devices,
+        on_dtype_mismatch=on_dtype_mismatch,
         rebuild=source is None,
         features=features,
         extraction=extraction,
     )
-    return _run(plan, infos, source)
+    return _run(plan, infos, source, check_features=check_features)
 
 
 def cohort_prediction_kwargs(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -239,7 +276,8 @@ def cohort_prediction_kwargs(config: Mapping[str, Any]) -> dict[str, Any]:
 
     The whole-slide keys of ``predict`` (``ensemble``, ``stitch``, ``restrict_to_mask``,
     ``split``) are accepted at their default and dropped. Raises ``ValueError`` for another
-    value of one, an unknown section or key, or a missing ``predict.output_dir``,
+    value of one, an unknown section or key (``predict.check_features`` included: skipping
+    the feature check is for Python only), or a missing ``predict.output_dir``,
     ``predict.bundles`` or ``cohort.records``.
     """
     if not isinstance(config, Mapping):
@@ -259,6 +297,12 @@ def cohort_prediction_kwargs(config: Mapping[str, Any]) -> dict[str, Any]:
     for key, default in WHOLE_SLIDE_KEYS.items():
         if key in sections["predict"] and sections["predict"].pop(key) != default:
             raise ValueError(_WHOLE_SLIDE_REFUSALS[key])
+    if "check_features" in sections["predict"]:
+        raise ValueError(
+            "predict.check_features is refused: a prediction config always checks that the "
+            "features are the ones the bundles were trained on. Skipping the check is for Python "
+            "only: soma.predict_cohort(..., check_features=False)."
+        )
     kwargs: dict[str, Any] = {}
     for name, keys in (("predict", PREDICT_KEYS), ("cohort", COHORT_KEYS)):
         extra = sorted(set(sections[name]) - set(keys))
@@ -300,7 +344,20 @@ _WHOLE_SLIDE_REFUSALS = {
 
 
 def _resolve(
-    *, output_dir, bundles, records, splits, subset, fold, batch_size, num_workers, devices, rebuild, features, extraction
+    *,
+    output_dir,
+    bundles,
+    records,
+    splits,
+    subset,
+    fold,
+    batch_size,
+    num_workers,
+    devices,
+    on_dtype_mismatch,
+    rebuild,
+    features,
+    extraction,
 ):
     """The plan (every value resolved, written as ``plan.yaml``) and what each bundle
     needs to predict. With ``rebuild`` (no source), the plan also holds the features and
@@ -315,6 +372,10 @@ def _resolve(
     for name, value, minimum in (("batch_size", batch_size, 1), ("num_workers", num_workers, 0)):
         if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
             raise ValueError(f"predict.{name} must be an integer >= {minimum}, got {value!r}")
+    if on_dtype_mismatch not in DTYPE_MISMATCH_POLICIES:
+        raise ValueError(
+            f"predict.on_dtype_mismatch must be one of {list(DTYPE_MISMATCH_POLICIES)}, got {on_dtype_mismatch!r}"
+        )
     if devices is not None:
         from soma.pipeline.parallel import resolve_devices
 
@@ -337,6 +398,7 @@ def _resolve(
             "batch_size": batch_size,
             "num_workers": num_workers,
             "devices": devices,
+            "on_dtype_mismatch": on_dtype_mismatch,
         },
         "cohort": _cohort(records, splits, subset, fold, samples="samples"),
     }
@@ -513,11 +575,13 @@ def _overlay(base: Any, top: Any) -> Any:
 def _bundle_info(path: Path) -> dict[str, Any]:
     """What predicting with a bundle needs, read from its ``model.json`` and
     ``preprocessing.json`` without loading its weights."""
-    from soma.learn.bundle import MODEL, PREPROCESSING, read_learner_record
+    from soma.learn.bundle import MODEL, PREPROCESSING, PROVENANCE, read_learner_record
 
     model = json.loads((path / MODEL).read_text(encoding="utf-8"))
-    preprocessing_path = path / PREPROCESSING
-    preprocessing = json.loads(preprocessing_path.read_text(encoding="utf-8")) if preprocessing_path.is_file() else {}
+    preprocessing, provenance = (
+        json.loads((path / name).read_text(encoding="utf-8")) if (path / name).is_file() else {}
+        for name in (PREPROCESSING, PROVENANCE)
+    )
     shape = model.get("shape")
     if shape == "grid":
         raise ValueError(
@@ -536,6 +600,10 @@ def _bundle_info(path: Path) -> dict[str, Any]:
         # The run's feature recipe; None when the run was handed its features, or the
         # bundle was saved by hand.
         "recipe": preprocessing.get("features"),
+        # The identity of the features the run was trained on
+        # (soma.pipeline.layout.source_identity); its type alone when they were not read
+        # from a soma feature cache, None when the bundle was saved by hand.
+        "feature_source": provenance.get("feature_source"),
     }
 
 
@@ -618,7 +686,9 @@ def _import_class(dotted: str) -> type:
 # --- the run ---------------------------------------------------------------------------- #
 
 
-def _run(plan: dict[str, Any], infos: Sequence[Mapping[str, Any]], source: Any) -> dict[str, Predictions]:
+def _run(
+    plan: dict[str, Any], infos: Sequence[Mapping[str, Any]], source: Any, *, check_features: bool = True
+) -> dict[str, Predictions]:
     """Predict with each bundle not done yet, from ``source`` or, when it is ``None``, from
     the features the plan's recipe extracts (only those of the bundles not done)."""
     from soma.evaluation import Predictions
@@ -627,7 +697,7 @@ def _run(plan: dict[str, Any], infos: Sequence[Mapping[str, Any]], source: Any) 
     unit = infos[0]["unit"]
     targets, folds = _work(plan, unit=unit)
     _guard_not_a_bundle(output_dir)
-    _guard_plan(output_dir, plan)
+    replaced = _guard_plan(output_dir, plan)
     identities = _identities(plan)
     if folds is not None:
         identities = [{**identity, **fold} for identity, fold in zip(identities, folds)]
@@ -638,15 +708,20 @@ def _run(plan: dict[str, Any], infos: Sequence[Mapping[str, Any]], source: Any) 
         if index not in pending:
             _guard_done(output_dir, name, targets[index])
     wanted = list(dict.fromkeys(sid for index in pending for sid in targets[index]))
+    pending_infos = [infos[index] for index in pending]
     if source is None:
         images = _images(plan, wanted, unit=unit) if wanted else None
     else:
-        feature_source, reasons = _check_source(output_dir, source, wanted, [infos[index] for index in pending])
+        feature_source, reasons = _check_source(output_dir, source, wanted, plan, pending_infos, check=check_features)
     output_dir.mkdir(parents=True, exist_ok=True)
+    if source is None and images is not None and replaced:
+        # Before the new plan is written: a launch that stops before then leaves a plan
+        # that still differs, so the next launch deletes them again.
+        _delete_stopped_extraction(output_dir)
     atomic_write_text(output_dir / PLAN_FILENAME, yaml.safe_dump(plan, sort_keys=False))
     if source is None and images is not None:
         source = _extract(plan, images, unit=unit)
-        feature_source, reasons = _check_source(output_dir, source, wanted, [infos[index] for index in pending])
+        feature_source, reasons = _check_source(output_dir, source, wanted, plan, pending_infos, check=check_features)
     elif source is None:
         # No sample to predict (every bundle is done): nothing is extracted, and the
         # source is the one the bundles were predicted from.
@@ -697,6 +772,28 @@ def _run(plan: dict[str, Any], infos: Sequence[Mapping[str, Any]], source: Any) 
     else:
         logger.info("every sample predicted by every bundle, under %s", output_dir)
     return results
+
+
+def _delete_stopped_extraction(output_dir: Path) -> None:
+    """Delete the tiling and the features a stopped launch of a replaced plan wrote under
+    ``output_dir``: they belong to other features under the same ids. An uncached
+    extraction resumes from its tiles, and a cached one serves its features before the
+    cache's. Raises ``ValueError``, before deleting anything, when either holds a cache
+    entry (a ``cache_metadata.json`` at any depth): a cache root is there."""
+    from soma.extract.cache import CACHE_METADATA_NAME
+
+    directories = [output_dir / EXTRACTION_DIRNAME / work for work in ("tiling", "features")]
+    for directory in directories:
+        if next(directory.rglob(CACHE_METADATA_NAME), None) is not None:
+            raise ValueError(
+                f"{directory} holds cache entries (a {CACHE_METADATA_NAME} under it). This launch "
+                f"replaces the plan of a launch that stopped before predicting, so soma deletes the "
+                f"tiling and the features that launch wrote there, and would delete these cache "
+                f"entries with them. Choose another predict.output_dir or features.cache.root_dir."
+            )
+    for directory in directories:
+        if directory.exists():
+            shutil.rmtree(directory)
 
 
 def _work(plan: Mapping[str, Any], *, unit: str) -> tuple[list[list[str]], list[dict[str, Any]] | None]:
@@ -755,14 +852,20 @@ def _patients(frame, wanted: list[list[str]], *, records: str) -> list[list[str]
     return [list(dict.fromkeys(patient_of[sid] for sid in ids)) for ids in wanted]
 
 
-def _guard_plan(output_dir: Path, plan: Mapping[str, Any]) -> None:
+def _guard_plan(output_dir: Path, plan: Mapping[str, Any]) -> bool:
     """Refuse a launch whose plan differs from the one ``output_dir`` was written with,
-    but for the keys a relaunch may change; log a changed ``batch_size``."""
+    but for the keys a relaunch may change; log a changed ``batch_size``. A plan nothing
+    was predicted from (no ``provenance.json``: the launch stopped before its first bundle,
+    such as at the feature check) binds nothing, and is replaced. Whether it is replaced
+    by one that differs: then the features its launch extracted into ``output_dir`` are
+    not this launch's."""
     path = output_dir / PLAN_FILENAME
     if not path.is_file():
-        return
+        return False
     saved = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     differing = _differences(_comparable(saved), _comparable(plan))
+    if not (output_dir / PROVENANCE_FILENAME).is_file():
+        return bool(differing)
     if differing:
         raise ValueError(
             f"Refusing to predict into {output_dir}: its {PLAN_FILENAME} differs from the "
@@ -779,6 +882,7 @@ def _guard_plan(output_dir: Path, plan: Mapping[str, Any]) -> None:
             output_dir,
             now,
         )
+    return False
 
 
 def _comparable(plan: Mapping[str, Any]) -> dict[str, Any]:
@@ -809,19 +913,136 @@ def _guard_source(output_dir: Path, feature_source: Mapping[str, Any]) -> None:
 
 
 def _check_source(
-    output_dir: Path, source: Any, ids: Sequence[str], infos: Sequence[Mapping[str, Any]]
+    output_dir: Path,
+    source: Any,
+    ids: Sequence[str],
+    plan: Mapping[str, Any],
+    infos: Sequence[Mapping[str, Any]],
+    *,
+    check: bool,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """The identity of ``source``, once it is the one ``output_dir``'s predictions were made
     from, and why it serves no features for each of ``ids`` it does not serve. A source
-    that serves any of ``ids`` must serve features as wide as the bundles were trained on."""
-    from soma.pipeline.layout import source_identity
+    that serves any of ``ids`` must serve features as wide as the bundles of ``infos``
+    (those to predict) were trained on and, with ``check``, the features they were trained
+    on (:func:`_check_features`)."""
+    from soma.pipeline.layout import feature_cache_record, source_identity
 
     feature_source = source_identity(source)
     _guard_source(output_dir, feature_source)
     reasons = _unserved(source, ids)
     if any(sid not in reasons for sid in ids):
         _check_feature_dim(source, infos)
+    if check and infos:
+        _check_features(infos, feature_source, feature_cache_record(source), plan)
     return feature_source, reasons
+
+
+def _check_features(
+    infos: Sequence[Mapping[str, Any]],
+    feature_source: Mapping[str, Any],
+    record: Mapping[str, Any] | None,
+    plan: Mapping[str, Any],
+) -> None:
+    """Refuse a source whose features are not the ones each bundle was trained on: the
+    fields of :func:`~soma.pipeline.layout.feature_source_differences`, recorded in the
+    bundle's ``provenance.json`` and read from the source's feature cache (``record``).
+
+    Under ``predict.on_dtype_mismatch: warn``, features stored at another dtype are
+    predicted from with a warning, when all that differs follows from the dtype: the
+    dtype, slide2vec's ``feature_dtype`` and the cache key, when the source's cache rebuilds
+    the bundle's key at the bundle's dtype. A bundle that records no identity of its
+    features is not compared, and one warning names such bundles. A source with no
+    identity is refused for a bundle that records one."""
+    from soma.pipeline.layout import feature_source_differences, records_features
+
+    rebuilt = "features" in plan
+    recorded = [info for info in infos if records_features(info["feature_source"])]
+    bare = [info["path"] for info in infos if not records_features(info["feature_source"])]
+    if recorded and not records_features(feature_source):
+        keys = list(dict.fromkeys(repr(info["feature_source"].get("cache_key")) for info in recorded))
+        how = (
+            "they were extracted without the feature cache (features.cache.enabled: false). Extract "
+            "them through the cache"
+            if rebuilt
+            else "they were not read from a soma feature cache. Give them through the cache, such as "
+            "soma.data.CachedSetSource over the run's features directory or a cache entry"
+        )
+        raise ValueError(
+            f"Refusing to predict: bundle(s) {[info['path'] for info in recorded]} record the identity "
+            f"of the features they were trained on (cache_key {', '.join(keys)}), but the source records "
+            f"none ({feature_source.get('type')}): {how}, or skip the check in Python with "
+            "soma.predict_cohort(..., check_features=False)."
+        )
+    refused: dict[str, list[str]] = {}
+    relaxed: dict[tuple[Any, Any], list[str]] = {}
+    hints: list[str] = []
+    for info in recorded:
+        trained_on = info["feature_source"]
+        differing = feature_source_differences(trained_on, feature_source)
+        fields = {field for field, _, _ in differing}
+        stored = (trained_on.get("dtype"), feature_source.get("dtype"))
+        if "dtype" in fields and fields <= {*DTYPE_FIELDS, "cache_key"} and _keyed_by_dtype(trained_on, record, fields):
+            if plan["predict"]["on_dtype_mismatch"] == "warn":
+                relaxed.setdefault(stored, []).append(info["path"])
+                continue
+            fix = f"set features.cache.dtype: {stored[0]} to extract them as the bundles' were, or " if rebuilt else ""
+            hints.append(
+                f"The features are stored as {stored[1]!r} and the bundles' were stored as {stored[0]!r}: "
+                f"{fix}set predict.on_dtype_mismatch: warn to predict from them as they are."
+            )
+        if "cache_key" in fields and rebuilt:
+            hints.append(_reader_hint(info, plan))
+        if differing:
+            details = "; ".join(f"{field} (recorded {old!r}, current {new!r})" for field, old, new in differing)
+            refused.setdefault(details, []).append(info["path"])
+    if refused:
+        listing = " ".join(
+            f"The source's features are not the ones bundle(s) {paths} were trained on: they differ in {details}."
+            for details, paths in refused.items()
+        )
+        ways = " ".join(dict.fromkeys(hint for hint in hints if hint))
+        raise ValueError(
+            f"Refusing to predict. {listing} {ways + ' ' if ways else ''}Give the features extracted as "
+            "the bundles' were, or skip the check in Python with soma.predict_cohort(..., check_features=False)."
+        )
+    for (trained, current), paths in relaxed.items():
+        warnings.warn(
+            f"The source's features are stored as {current!r}, but bundle(s) {paths} were trained on "
+            f"features stored as {trained!r} (predict.on_dtype_mismatch: warn). Their values differ from "
+            "the bundles' by the rounding of the other dtype.",
+            stacklevel=5,
+        )
+    if bare:
+        warnings.warn(
+            f"bundle(s) {bare} record no identity of the features they were trained on: they were "
+            "saved with soma.save, or their run read features outside a soma feature cache. soma "
+            "cannot check that the source's features are theirs, and predicts from them as they are.",
+            stacklevel=5,
+        )
+
+
+def _keyed_by_dtype(trained_on: Mapping[str, Any], record: Mapping[str, Any] | None, fields: set[str]) -> bool:
+    """Whether the source's cache key is the bundle's but for the dtype it hashes: the
+    source's cache record rebuilds the bundle's key at the bundle's dtype."""
+    from soma.extract.cache.keys import cache_key_at_dtype
+
+    if "cache_key" not in fields:
+        return True
+    return record is not None and cache_key_at_dtype(dict(record), trained_on["dtype"]) == trained_on["cache_key"]
+
+
+def _reader_hint(info: Mapping[str, Any], plan: Mapping[str, Any]) -> str:
+    """Why a rebuilt source's cache key differs when its slides were read with another
+    reader than the bundle's run; empty otherwise."""
+    tiling = (info["recipe"].get("extraction") or {}).get("tiling") or {}
+    reader = (plan["extraction"].get("tiling") or {}).get("backend")
+    if not tiling or reader == tiling.get("backend"):
+        return ""
+    return (
+        f"The slides were read with {reader!r} and the bundles' with {tiling.get('backend')!r}: the slide "
+        "reader is part of the cache key. Remove extraction.tiling.backend to read them as the bundles' were."
+    )
 
 
 def _saved_source(output_dir: Path) -> dict[str, Any] | None:
