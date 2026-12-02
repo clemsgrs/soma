@@ -12,7 +12,6 @@ from slide2vec import ExecutionOptions
 from soma.config import CacheOptions, FeaturesConfig
 from soma.data import CachedSetSource
 from soma.pipeline import Pipeline
-from soma.pipeline.build import check_has_features
 from tests.experiment_configs import experiment
 from tests.extraction_configs import extraction, tissue_masks
 from tests.whole_slides import SPACING_UM, TIFFFILE, TILE, blocky, write_mask, write_records, write_slide
@@ -69,21 +68,47 @@ def test_a_run_over_a_cohort_no_slide_of_which_has_tiles_is_refused_before_any_f
     assert not list((tmp_path / "runs").rglob("bundle"))
 
 
-def test_a_source_whose_listed_samples_have_no_payload_is_refused_naming_the_missing_payloads(tmp_path: Path):
-    """The feature manifest lists two samples ``success`` and one ``empty``, but no payload
-    is on disk: the refusal says so, as the source's own error does."""
+def test_a_run_on_a_supplied_source_whose_listed_samples_have_no_payload_is_refused_naming_the_missing_payloads(
+    tmp_path: Path,
+):
+    """The supplied source's feature manifest lists two samples ``success`` and one
+    ``empty``, but no payload is on disk: the run refusal says so, as the source's own
+    error does. The refusal comes before anything reads the source's feature dimension."""
+    ids = ("s0", "s1", "s2")
+    records = write_records(
+        tmp_path / "dataset.csv",
+        [
+            {"sample_id": sample_id, "image_path": f"/slides/{sample_id}.svs", "label": label}
+            for sample_id, label in zip(ids, ("tumor", "normal", "tumor"))
+        ],
+    )
+    splits = write_records(
+        tmp_path / "splits.csv",
+        [{"sample_id": sample_id, "split": split} for sample_id, split in zip(ids, ("train", "tune", "test"))],
+    )
+    feature_dir = tmp_path / "features"
+    feature_dir.mkdir()
     write_records(
-        tmp_path / "process_list.csv",
+        feature_dir / "process_list.csv",
         [
             {"sample_id": "s0", "feature_status": "success"},
             {"sample_id": "s1", "feature_status": "success"},
             {"sample_id": "s2", "feature_status": "empty"},
         ],
     )
-    source = CachedSetSource(tmp_path)
+    config = experiment(
+        records,
+        splits,
+        output_dir=tmp_path / "runs",
+        aggregator="mean_pool",
+        loaders={"batch_size": 1, "num_workers": 0, "pin_memory": False, "persistent_workers": False},
+        trainer={"max_epochs": 1},
+    )
+    source = CachedSetSource(feature_dir)
 
     listing = r"\['s0', 's1'\] \(no payload\); \['s2'\] \(no tiles\)"
     with pytest.raises(ValueError, match=rf"nothing to train on: {listing}\. A slide has no tiles"):
-        check_has_features(source)
+        Pipeline(config, source=source).run()
+    assert not list((tmp_path / "runs").rglob("bundle"))
     with pytest.raises(ValueError, match=listing):
         source.feature_dim

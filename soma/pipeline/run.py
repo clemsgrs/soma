@@ -495,7 +495,9 @@ class Pipeline:
         if source is not None:
             # A supplied image source under ``features.kind: live`` is re-encoded by the
             # run's frozen encoder stage, like the one built below; supplied grids are cached.
-            cached_grids = isinstance(source, GridSource)
+            # Only a live run probes the protocol: the check reads the source's properties,
+            # and a set source with no sample raises on its feature dimension.
+            cached_grids = live and isinstance(source, GridSource)
             if live and cached_grids and plan.loaders.augment is not None:
                 raise ValueError(
                     "loaders.augment needs pixels re-encoded by an encoder stage, but the supplied "
