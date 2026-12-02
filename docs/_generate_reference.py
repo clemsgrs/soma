@@ -212,9 +212,13 @@ def build_cli_rst() -> str:
            :doc:`whole-slide-inference` for ``soma predict`` outputs.
 
         ``soma predict CONFIG``
-           Predict over whole slides with trained segmentation or detection
-           bundles, all of one family.
-           The config has three sections: ``predict`` (``output_dir``,
+           Predict a cohort with trained bundles, all of one shape. The
+           bundles' shape picks what is written: segmentation and detection
+           bundles predict whole slides, the other (set-shape) bundles one row
+           per image, slide or patient. Bundles of both shapes are refused.
+
+           Segmentation and detection bundles, all of one family:
+           the config has three sections: ``predict`` (``output_dir``,
            ``bundles``, ``ensemble``, ``stitch``, ``restrict_to_mask``,
            ``batch_size``, ``num_workers``, ``devices``, ``split``),
            ``cohort`` (``records``, and
@@ -241,6 +245,33 @@ def build_cli_rst() -> str:
            ``<output_dir>/plan.yaml`` first; ``soma predict <output_dir>/plan.yaml``
            replays it and predicts only the slides not done yet. The same in
            Python: :func:`soma.predict_slides`. See :doc:`whole-slide-inference`.
+
+           Set-shape bundles: the config has four sections: ``predict``
+           (``output_dir``, ``bundles``, ``batch_size``, ``num_workers``,
+           ``devices``: one device), ``cohort`` (as above), ``features``
+           (``cache`` and ``execution``, the schemas of a run config) and
+           ``extraction`` (``tiling.backend`` only). ``ensemble: true`` is
+           refused, and so is any value of ``stitch``, ``restrict_to_mask``
+           and ``split`` but their default. The features of the samples to
+           predict are extracted again with the recipe the bundles record
+           (encoder, extraction, spacing policy and precision), through the
+           feature cache. All bundles must record the same recipe, and a
+           bundle that records none is refused. With the run's cache root
+           (``features.cache.root_dir``; by default ``<output_dir>/cache``),
+           the features the run extracted are reused. Setting a key the
+           recipe decides, ``execution.precision`` included, to another value
+           is refused; ``extraction.tiling.backend`` reads the slides with
+           another reader, with a warning. The records must give the
+           ``mask_path`` of each slide when the run tiled with masks, and the
+           ``coordinates_path`` of each slide when the run was given tile
+           coordinates. Each bundle writes
+           ``<output_dir>/<bundle>/predictions.parquet``, one row per
+           predicted sample in the format a run writes, and
+           ``not_predicted.parquet``, the samples without features and why.
+           ``plan.yaml`` spells out the recipe, and replays as above: a bundle
+           is done when its ``predictions.parquet`` exists, and the extraction
+           resumes through the cache. The same in Python, also from features
+           extracted elsewhere: :func:`soma.predict_cohort`.
 
         ``soma compact-index OUTPUT_ROOT``
            Compact ``indexes/runs.csv`` to the latest row per run. Readers

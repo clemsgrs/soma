@@ -153,6 +153,48 @@ def save_bundle(
     return soma.save(fit, path, preprocessing=recorded, provenance=provenance)
 
 
+def feature_recipe(**changes) -> dict:
+    """What a set-shape bundle of a run over whole slides records as its feature recipe
+    (``preprocessing.json``'s ``features``): the ``fake`` encoder over 32 px tiles at
+    0.5 µm/px read with tifffile, Otsu segmentation, at fp32; ``changes`` replace keys."""
+    from soma.config import plain
+    from tests.extraction_configs import extraction, tissue_masks
+
+    tiled = extraction(SPACING_UM, TILE, method="otsu", masks=tissue_masks(0.5), tiling_fields=TIFFFILE)
+    return {
+        "encoder": {"name": "fake", "params": {}},
+        "extraction": plain(tiled),
+        "spacing_policy": "strict",
+        "execution": {"precision": "fp32"},
+        "supplied_coordinates": False,
+        **changes,
+    }
+
+
+def save_set_bundle(path, *, recipe=None, seed: int = 0, provenance=None):
+    """A slide-level binary classification bundle over bags of the ``fake`` encoder's
+    3 features (mean pooling, random weights), built from the ``mil`` learner leaf.
+    ``recipe`` is the feature recipe it records (:func:`feature_recipe`); without it, it
+    records none, as a bundle saved by hand."""
+    from soma.learn import MILLearner
+    from soma.learn.bundle import record_leaf
+    from soma.pipeline.build import build_set_model
+
+    torch.manual_seed(seed)
+    model = build_set_model(
+        kind="mil",
+        feature_dim=3,
+        head={"name": "binary_classification", "params": {"num_classes": 2}},
+        aggregator={"name": "mean_pool", "params": {}},
+    )
+    learner = record_leaf(MILLearner(model), "mil", {})
+    preprocessing = {"shape": "set", "unit": "slide", "task_family": "classification", "feature_dim": 3}
+    if recipe is not None:
+        preprocessing["features"] = recipe
+    fit = FitResult(learner, pd.DataFrame(), 0, ("loss", 0.0), None, 0)
+    return soma.save(fit, path, preprocessing=preprocessing, provenance=provenance)
+
+
 def fold_provenance(records, splits, fold: int) -> dict:
     """What a run's fold bundle records of its fold, as ``soma run`` writes it: ``fold``,
     ``num_folds`` and the ``fold_assignments`` of that fold of ``splits``."""

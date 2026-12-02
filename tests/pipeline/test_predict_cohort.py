@@ -1,8 +1,10 @@
-"""``soma.predict_cohort``: set-shape bundles over a cohort, from a ready feature source.
+"""``soma.predict_cohort``: set-shape bundles over a cohort, from a ready feature source or
+from the features their recipe rebuilds.
 
 The scenarios of ``tests/e2e/test_predict_cohort.py`` cover a cross-validated run, a
-cohort without splits and the resume. These tests cover the other units and source
-ranks, the learner record and the refusals.
+cohort without splits, the resume, and the rebuild through the cache. These tests cover
+the other units and source ranks, the learner record, the slide reader and the
+refusals.
 """
 
 from __future__ import annotations
@@ -11,9 +13,11 @@ import dataclasses
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 import torch
+import yaml
 from torch import nn
 
 import soma
@@ -22,7 +26,15 @@ from soma.learn import FitResult, MILLearner
 from soma.learn.bundle import record_builder, record_leaf
 from soma.pipeline.build import build_set_model
 from tests.experiment_configs import experiment
-from tests.whole_slides import save_bundle
+from tests.whole_slides import (
+    blocky,
+    feature_recipe,
+    save_bundle,
+    save_set_bundle,
+    write_mask,
+    write_records,
+    write_slide,
+)
 
 D = 4
 HEAD = {"name": "binary_classification", "params": {"num_classes": 2}}
@@ -477,3 +489,186 @@ def test_fold_bundle_needs_a_bundle_that_records_its_fold(tmp_path):
             fold="bundle",
             source=_bags(["c"]),
         )
+
+
+# --- features rebuilt from the bundles' recipe ------------------------------------------ #
+
+
+def _slides(tmp_path: Path, ids=("s0", "s1"), *, masks: bool = True, **columns) -> Path:
+    """128 px slides of random blocks, each with a tissue mask over all of it unless
+    ``masks`` is false, and their records."""
+    rows = []
+    for index, sid in enumerate(ids):
+        row = {"sample_id": sid, "image_path": str(write_slide(tmp_path / f"{sid}.tif", blocky(128, 128, seed=index)))}
+        if masks:
+            row["mask_path"] = str(write_mask(tmp_path / f"{sid}_mask.tif", np.ones((128, 128), dtype=np.uint8)))
+        rows.append({**row, **{key: values[index] for key, values in columns.items()}})
+    return Path(write_records(tmp_path / "slides.csv", rows))
+
+
+def _masked_recipe(**changes) -> dict:
+    """The recipe of a run whose every slide had a tissue mask: soma tiled with them."""
+    recipe = feature_recipe(**changes)
+    recipe["extraction"]["segmentation"]["method"] = "precomputed_mask"
+    return recipe
+
+
+def _rebuild(tmp_path: Path, bundles, records, **kwargs):
+    """``soma.predict_cohort`` into ``tmp_path / "out"``, the features rebuilt from the
+    bundles' recipe under the cache root ``tmp_path / "cache"``."""
+    features = kwargs.pop("features", {"cache": {"root_dir": str(tmp_path / "cache")}})
+    return soma.predict_cohort(
+        output_dir=tmp_path / "out", bundles=bundles, records=records, features=features, **kwargs
+    )
+
+
+@pytest.mark.parametrize("recorded", ["no key", "null"], ids=["saved by hand", "handed its features"])
+def test_a_bundle_that_records_no_feature_recipe_is_refused_without_a_source(tmp_path, recorded):
+    bundle = save_set_bundle(tmp_path / "run" / "bundle")
+    if recorded == "null":
+        preprocessing = json.loads((bundle / "preprocessing.json").read_text())
+        (bundle / "preprocessing.json").write_text(json.dumps({**preprocessing, "features": None}))
+
+    refusal = (
+        r"(?s)run/bundle'\] record no feature recipe.*handed its features, they were saved with "
+        r"soma\.save, or an older soma wrote them.*soma\.predict_cohort\(\.\.\., source=\.\.\.\)"
+    )
+    with pytest.raises(ValueError, match=refusal):
+        _rebuild(tmp_path, bundle, _slides(tmp_path))
+    assert not (tmp_path / "out").exists()
+
+
+def test_bundles_that_record_different_feature_recipes_are_refused(tmp_path):
+    other = feature_recipe()
+    other["extraction"]["tiling"]["requested_spacing_um"] = 0.25
+    bundles = [
+        save_set_bundle(tmp_path / "a" / "bundle", recipe=feature_recipe()),
+        save_set_bundle(tmp_path / "b" / "bundle", recipe=other),
+    ]
+
+    refusal = (
+        r"must record one feature recipe, but theirs differ in "
+        r"features\.extraction\.tiling\.requested_spacing_um .*Predict the bundles of each recipe in a call of their own"
+    )
+    with pytest.raises(ValueError, match=refusal):
+        _rebuild(tmp_path, bundles, _slides(tmp_path))
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    ("features", "match"),
+    [
+        ({"kind": "cached"}, r"features sets features\.kind, which the bundles decide.*takes cache and execution only"),
+        (
+            {"extraction": {"tiling": {"backend": "openslide"}}},
+            r"features sets features\.extraction, which the bundles decide.*extraction\.tiling\.backend\): remove",
+        ),
+        ({"encoder": "fake-slide"}, r"features\.encoder is 'fake-slide', but the bundles decide it: they record"),
+        ({"spacing_policy": "native_if_coarser"}, r"features\.spacing_policy is 'native_if_coarser', but the bundles"),
+        (
+            {"execution": {"precision": "fp16"}},
+            r"features\.execution\.precision is 'fp16', but the bundles decide it: their features were computed "
+            r"at 'fp32', and the precision is part of the feature cache key\. Remove features\.execution\.precision",
+        ),
+    ],
+    ids=["kind", "extraction", "encoder", "spacing_policy", "precision"],
+)
+def test_a_features_key_the_bundles_decide_is_refused(tmp_path, features, match):
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=feature_recipe())
+
+    with pytest.raises(ValueError, match=match):
+        _rebuild(tmp_path, bundle, _slides(tmp_path), features=features)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    ("extraction", "named"),
+    [
+        ({"tiling": {"backend": "openslide", "overlap": 0.5}}, r"extraction\.tiling\.overlap"),
+        ({"segmentation": {"method": "hsv"}}, r"extraction\.segmentation\.method"),
+        ({"masks": {"min_coverage": {"tissue": 0.1}}}, r"extraction\.masks\.min_coverage\.tissue"),
+    ],
+    ids=["overlap", "segmentation", "coverage"],
+)
+def test_an_extraction_key_other_than_the_slide_reader_is_refused(tmp_path, extraction, named):
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=feature_recipe())
+
+    refusal = rf"extraction sets {named} to another value than the bundles' feature recipe.*Only extraction\.tiling\.backend"
+    with pytest.raises(ValueError, match=refusal):
+        _rebuild(tmp_path, bundle, _slides(tmp_path), extraction=extraction)
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_slide_reader_is_refused_for_bundles_trained_on_images_read_whole(tmp_path):
+    recipe = feature_recipe()
+    recipe["extraction"]["tiling"] = None
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=recipe)
+
+    with pytest.raises(ValueError, match=r"trained on images read whole, without tiling\. Remove extraction\.tiling"):
+        _rebuild(tmp_path, bundle, _slides(tmp_path), extraction={"tiling": {"backend": "openslide"}})
+
+
+def test_another_slide_reader_reads_the_slides_with_a_warning_and_the_plan_records_it(tmp_path):
+    """The bundles' run read its slides with OpenSlide; these are read with tifffile."""
+    recipe = _masked_recipe()
+    recipe["extraction"]["tiling"].update(backend="openslide", requested_backend="openslide")
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=recipe)
+
+    with pytest.warns(UserWarning, match=r"extraction\.tiling\.backend is 'tifffile'.*read with 'openslide'"):
+        predicted = _rebuild(tmp_path, bundle, _slides(tmp_path), extraction={"tiling": {"backend": "tifffile"}})
+
+    assert list(predicted["run"].frame["sample_id"]) == ["s0", "s1"]
+    tiling = yaml.safe_load((tmp_path / "out" / "plan.yaml").read_text())["extraction"]["tiling"]
+    assert (tiling["backend"], tiling["requested_backend"]) == ("tifffile", "tifffile")
+
+
+def test_features_or_extraction_with_a_source_is_refused(tmp_path):
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=feature_recipe())
+    records = _records(tmp_path / "records.csv", ["a"])
+
+    with pytest.raises(ValueError, match=r"features set how the features are rebuilt.*give one or the other"):
+        soma.predict_cohort(
+            output_dir=tmp_path / "out", bundles=bundle, records=records, source=_bags(["a"]), features={}
+        )
+
+
+def test_a_recipe_tiled_with_masks_needs_a_mask_for_every_slide_to_predict(tmp_path):
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=_masked_recipe())
+    records = _slides(tmp_path, ["s0", "s1"], masks=False)
+
+    refusal = r"recipe records the segmentation precomputed_mask.*2 slide\(s\) to predict have no mask_path: \['s0', 's1'\]\. Add"
+    with pytest.raises(ValueError, match=refusal):
+        _rebuild(tmp_path, bundle, records)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    ("recorded", "given", "match"),
+    [
+        (True, False, r"supplied_coordinates: true\), but .* gives no coordinates_path.*Add a coordinates_path column"),
+        (False, True, r"gives each slide's tile coordinates.*supplied_coordinates: false\)\. Drop the coordinates_path"),
+    ],
+    ids=["recorded, not given", "given, not recorded"],
+)
+def test_the_records_must_give_tile_coordinates_as_the_run_was_given_them(tmp_path, recorded, given, match):
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=feature_recipe(supplied_coordinates=recorded))
+    coordinates = {"coordinates_path": [str(tmp_path / "s0.npz"), str(tmp_path / "s1.npz")]} if given else {}
+    records = _slides(tmp_path, masks=False, **coordinates)
+
+    with pytest.raises(ValueError, match=match):
+        _rebuild(tmp_path, bundle, records)
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_relaunch_may_change_the_extraction_s_execution_but_not_its_cache(tmp_path):
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=_masked_recipe())
+    records = _slides(tmp_path)
+    execution = {"num_gpus": 1, "num_workers_per_gpu": 0, "num_preprocessing_workers": 0}
+    cache = {"root_dir": str(tmp_path / "cache")}
+    first = _rebuild(tmp_path, bundle, records, features={"cache": cache, "execution": {**execution, "batch_size": 8}})
+
+    again = _rebuild(tmp_path, bundle, records, features={"cache": cache, "execution": {**execution, "batch_size": 4}})
+    assert again["run"].frame.equals(first["run"].frame)
+    other = {"cache": {"root_dir": str(tmp_path / "other")}, "execution": execution}
+    with pytest.raises(ValueError, match=r"differing keys: \['features\.cache\.root_dir'\]"):
+        _rebuild(tmp_path, bundle, records, features=other)

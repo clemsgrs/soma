@@ -67,7 +67,7 @@ from soma.config import hydrate, plain
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["predict_slides", "resolve_slide_prediction", "slide_prediction_kwargs"]
+__all__ = ["bundles_shape", "predict_slides", "resolve_slide_prediction", "slide_prediction_kwargs"]
 
 PLAN_FILENAME = "plan.yaml"
 PROVENANCE_FILENAME = "provenance.json"
@@ -221,6 +221,12 @@ def slide_prediction_kwargs(config: Mapping[str, Any]) -> dict[str, Any]:
     ``predict.bundles`` or ``cohort.records``."""
     if not isinstance(config, Mapping):
         raise ValueError(f"a prediction config is a mapping of sections, got {type(config).__name__}")
+    if "features" in config:
+        raise ValueError(
+            "a prediction config of segmentation or detection bundles has no features section: "
+            "these bundles encode each tile with the encoder they record, and the extraction "
+            "section sets how the slides are tiled. Remove the features section."
+        )
     sections = {"predict": PREDICT_KEYS, "cohort": COHORT_KEYS}
     unknown = sorted(set(config) - {*sections, "extraction"})
     if unknown:
@@ -361,6 +367,28 @@ def _bundle_dirs(bundles) -> list[Path]:
     if repeated:
         raise ValueError(f"predict.bundles names a bundle more than once: {repeated}")
     return found
+
+
+def bundles_shape(bundles) -> str:
+    """The shape the bundles ``bundles`` names record (``model.json``'s ``shape``):
+    ``"grid"`` for segmentation and detection bundles, which :func:`predict_slides`
+    predicts, or ``"set"`` for the others, which :func:`soma.predict_cohort` predicts.
+    Raises ``ValueError`` for bundles of both shapes."""
+    from soma.learn.bundle import MODEL
+
+    paths = _bundle_dirs(bundles)
+    shapes = {path: json.loads((path / MODEL).read_text(encoding="utf-8")).get("shape") for path in paths}
+    if len(set(shapes.values())) > 1:
+        listing = "; ".join(
+            f"{shape}: {[str(path) for path, other in shapes.items() if other == shape]}"
+            for shape in sorted(set(shapes.values()), key=str)
+        )
+        raise ValueError(
+            "the bundles of one prediction must be of one shape: segmentation and detection "
+            "bundles (grid) predict whole slides, the others (set) one row per sample. These "
+            f"are {listing}. Predict each shape in a call of its own."
+        )
+    return str(shapes[paths[0]])
 
 
 def _fold_number(bundle: Path) -> tuple[int, str]:

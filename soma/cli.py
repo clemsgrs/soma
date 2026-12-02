@@ -1299,17 +1299,29 @@ def _build_evaluate_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_predict(args: argparse.Namespace) -> int:
-    from soma.pipeline.slide_prediction import predict_slides, slide_prediction_kwargs
+    from soma.pipeline.cohort_prediction import cohort_prediction_kwargs, predict_cohort
+    from soma.pipeline.slide_prediction import bundles_shape, predict_slides, slide_prediction_kwargs
 
     try:
         config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
-        kwargs = slide_prediction_kwargs(config)
-        index = predict_slides(**kwargs)
+        section = config.get("predict") if isinstance(config, dict) else None
+        bundles = section.get("bundles") if isinstance(section, dict) else None
+        # The bundles' shape picks the verb; a config without bundles is refused by either.
+        set_shape = bundles is not None and bundles_shape(bundles) == "set"
+        if set_shape:
+            kwargs = cohort_prediction_kwargs(config)
+            predicted = predict_cohort(**kwargs)
+        else:
+            kwargs = slide_prediction_kwargs(config)
+            index = predict_slides(**kwargs)
     except (ValueError, FileNotFoundError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 2
     output_dir = Path(kwargs["output_dir"]).expanduser().resolve()
-    print(f"{len(index)} prediction(s) in {output_dir}; their index is {output_dir / 'index.parquet'}")
+    if set_shape:
+        print(f"{len(predicted)} bundle(s) predicted in {output_dir}, each in a directory of its own")
+    else:
+        print(f"{len(index)} prediction(s) in {output_dir}; their index is {output_dir / 'index.parquet'}")
     return 0
 
 
@@ -1317,19 +1329,27 @@ def _build_predict_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="soma predict",
         description=(
-            "Predict over whole slides with trained segmentation or detection bundles: one "
-            "file per slide and bundle. A segmentation bundle writes a label TIFF, where class "
-            "k is stored as k + 1 and 0 means not predicted; a detection bundle writes a "
-            "parquet of points (x and y in level-0 pixels, class, score), with no threshold "
-            "applied. The config has a predict section (output_dir, bundles, ensemble, "
-            "stitch, restrict_to_mask, batch_size, num_workers, devices, split), a cohort section (records, and optionally "
-            "splits, subset and fold: a fold, or bundle for each bundle's own fold) and an "
-            "extraction section (the features.extraction "
+            "Predict a cohort with trained bundles. The bundles' shape picks what is written; "
+            "bundles of both shapes are refused. Segmentation and detection bundles predict "
+            "whole slides: one file per slide and bundle. A segmentation bundle writes a label "
+            "TIFF, where class k is stored as k + 1 and 0 means not predicted; a detection "
+            "bundle writes a parquet of points (x and y in level-0 pixels, class, score), with "
+            "no threshold applied. Their config has a predict section (output_dir, bundles, "
+            "ensemble, stitch, restrict_to_mask, batch_size, num_workers, devices, split), a "
+            "cohort section (records, and optionally splits, subset and fold: a fold, or bundle "
+            "for each bundle's own fold) and an extraction section (the features.extraction "
             "schema, without the tile size and spacing, which come from the bundles). The "
             "slides are read with the reader the bundles record unless "
-            "extraction.tiling.backend names one. The resolved plan is written to "
-            "<output_dir>/plan.yaml before any slide is predicted; soma predict "
-            "<output_dir>/plan.yaml replays it and predicts only the slides not done yet."
+            "extraction.tiling.backend names one. The other (set-shape) bundles write one "
+            "predictions.parquet per bundle, one row per image, slide or patient, and a "
+            "not_predicted.parquet. Their config has a predict section (output_dir, bundles, "
+            "batch_size, num_workers, devices: one device), the same cohort section, a features "
+            "section (cache and execution, the schemas of a run config) and an extraction "
+            "section (tiling.backend only). Their features are extracted with the recipe the "
+            "bundles record, through the feature cache: with the run's cache root, nothing is "
+            "extracted again. The resolved plan is written to <output_dir>/plan.yaml before "
+            "anything is predicted; soma predict <output_dir>/plan.yaml replays it and predicts "
+            "only what is not done yet."
         ),
     )
     parser.add_argument("config", help="Prediction YAML, or the plan.yaml of an earlier prediction.")
@@ -1386,7 +1406,7 @@ def _print_top_level_help() -> None:
         "  reproduce    curate → run → score a registered benchmark, check its tolerance band\n"
         "  leaderboard  render a faceted view over the run dirs under an output root\n"
         "  evaluate     score predictions against a cohort's targets\n"
-        "  predict      predict label maps or points over whole slides with trained bundles\n"
+        "  predict      predict a cohort with trained bundles: whole-slide maps or points, or one row per sample\n"
         "  compact-index  rewrite the append-only runs.csv with one row per run\n"
         "\n"
         "examples:\n"
