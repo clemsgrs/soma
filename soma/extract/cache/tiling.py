@@ -84,7 +84,6 @@ def _canonical_artifact_destination(
     *,
     artifact_stem: str,
     column_name: str,
-    source_path: Path,
     artifacts_dir: Path,
     previews_dir: Path,
 ) -> Path:
@@ -96,9 +95,9 @@ def _canonical_artifact_destination(
         return artifacts_dir / f"{artifact_stem}.coordinates.npz"
     if column_name == "coordinates_meta_path":
         return artifacts_dir / f"{artifact_stem}.coordinates.meta.json"
-    suffix = "".join(source_path.suffixes)
-    stem = f"{artifact_stem}.{column_name.removesuffix('_path')}"
-    return artifacts_dir / f"{stem}{suffix}"
+    if column_name == "tiles_tar_path":
+        return artifacts_dir / f"{artifact_stem}.tiles_tar.tar"
+    raise ValueError(f"no cached artifact name for column {column_name!r}")
 
 
 def _is_same_file(source: Path, destination: Path) -> bool:
@@ -420,7 +419,6 @@ def write_tiling_cache_payload(
             destination = _canonical_artifact_destination(
                 artifact_stem=sample_cache_stem,
                 column_name=column_name,
-                source_path=source_path,
                 artifacts_dir=cache_resolution.artifacts_dir,
                 previews_dir=cache_resolution.previews_dir,
             )
