@@ -346,6 +346,19 @@ def test_normalization_leaves_feature_cache_key_untouched(method):
     assert _config_key(on) == _config_key(off) == "7c61518e6c647449"
 
 
+@pytest.mark.parametrize("record", [{}, {"requested_backend": "asap", "requested_mask_backend": "auto"}])
+def test_a_config_read_back_from_its_dump_keeps_its_cache_keys(record):
+    """A dump leaves out hs2p's ``requested_backend`` and ``requested_mask_backend``; an
+    older dump holds them. Read back, both key the tiling and the features as before."""
+    dumped = _slide_config().to_dict()
+    dumped["features"]["extraction"]["tiling"].update(record)
+
+    loaded = ExperimentConfig.from_dict(dumped)
+
+    assert build_tiling_cache_key(preprocessing=loaded.features.extraction) == "dea772efb5954c29"
+    assert _config_key(loaded) == "7c61518e6c647449"
+
+
 @pytest.mark.parametrize(
     "projection",
     [

@@ -156,10 +156,13 @@ def comparable(payload: Mapping[str, Any]) -> dict[str, Any]:
 
     A tiling field that hs2p added after the plan was saved takes the one value the plan
     meant (``LEGACY_TILING_VALUES``): a ``plan.yaml`` without ``tiling.grid`` is on the
-    contour grid. An unset ``cohort.train_subset`` is left out, so a plan without a
-    subset compares equal to a ``plan.yaml`` saved before the field existed.
+    contour grid. hs2p's record of the tiling's readers, which an older ``plan.yaml``
+    holds, is left out (:func:`~soma.extract.preprocessing.without_requested_backends`).
+    An unset ``cohort.train_subset`` is left out, so a plan without a subset compares
+    equal to a ``plan.yaml`` saved before the field existed.
     """
     from soma.extract.cache.keys import LEGACY_TILING_VALUES
+    from soma.extract.preprocessing import without_requested_backends
 
     payload = copy.deepcopy(dict(payload))
     run = payload.get("run")
@@ -177,10 +180,9 @@ def comparable(payload: Mapping[str, Any]) -> dict[str, Any]:
     cohort = payload.get("cohort")
     if isinstance(cohort, dict) and cohort.get("train_subset") is None:
         cohort.pop("train_subset", None)
-    tiling = ((payload.get("features") or {}).get("extraction") or {}).get("tiling")
-    if isinstance(tiling, dict):
-        for name, value in LEGACY_TILING_VALUES.items():
-            tiling.setdefault(name, value)
+    extraction = (payload.get("features") or {}).get("extraction") or {}
+    if isinstance(extraction.get("tiling"), dict):
+        extraction["tiling"] = {**LEGACY_TILING_VALUES, **without_requested_backends(extraction["tiling"])}
     return payload
 
 

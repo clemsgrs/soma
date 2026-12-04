@@ -610,10 +610,7 @@ def _extraction(given, *, tile_px: int, spacing_um: float, tolerance: float, inf
             )
     if tiling.get("grid", "slide") != "slide":
         raise ValueError(f"extraction.tiling.grid must be 'slide' for whole-slide prediction, got {tiling['grid']!r}")
-    # ``backend`` and ``mask_backend`` name the readers. hs2p tiles with its ``requested_*``
-    # record of them, which a saved plan.yaml holds: drop it so hs2p fills it from the plan.
-    for key in ("requested_backend", "requested_mask_backend"):
-        tiling.pop(key, None)
+    # hs2p's record of the readers, which a saved plan.yaml holds, is dropped by hydrate.
     data["tiling"] = {
         "tolerance": tolerance,
         "overlap": 0.0,

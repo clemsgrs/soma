@@ -399,6 +399,31 @@ def test_a_plan_saved_before_hs2p_had_a_tile_grid_resumes_in_its_run_dir(tmp_pat
     assert open_run(_plan(resumed), config=resumed, num_folds=1)[0].run_dir == layout.run_dir
 
 
+def test_a_run_saves_its_config_and_plan_without_hs2p_s_record_of_the_readers(tmp_path: Path):
+    started = _make_config(tmp_path)
+    layout, _ = open_run(_plan(started), config=started, num_folds=1)
+
+    for name in ("config.yaml", "plan.yaml"):
+        tiling = yaml.safe_load((layout.run_dir / name).read_text())["features"]["extraction"]["tiling"]
+        assert (tiling["backend"], tiling["mask_backend"]) == ("auto", "auto")
+        assert not {"requested_backend", "requested_mask_backend"} & set(tiling)
+
+
+def test_a_plan_saved_with_hs2p_s_record_of_the_readers_resumes_in_its_run_dir(tmp_path: Path):
+    """soma used to save hs2p's ``requested_backend`` and ``requested_mask_backend`` in
+    plan.yaml. They restate ``backend`` and ``mask_backend``, so the run resumes."""
+    started = _make_config(tmp_path)
+    layout, _ = open_run(_plan(started), config=started, num_folds=1)
+    plan_path = layout.run_dir / "plan.yaml"
+    saved = yaml.safe_load(plan_path.read_text())
+    saved["features"]["extraction"]["tiling"].update(requested_backend="auto", requested_mask_backend="auto")
+    plan_path.write_text(yaml.safe_dump(saved))
+
+    resumed = _with_run(started, resume=True)
+
+    assert open_run(_plan(resumed), config=resumed, num_folds=1)[0].run_dir == layout.run_dir
+
+
 def test_a_plan_saved_before_cohorts_had_a_train_subset_resumes_in_its_run_dir(tmp_path: Path):
     """A plan.yaml saved before ``cohort.train_subset`` existed trains on the whole train
     split, which is what the unset field means, so the run resumes."""

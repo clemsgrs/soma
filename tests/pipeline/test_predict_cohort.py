@@ -761,6 +761,26 @@ def test_another_slide_reader_reads_the_slides_with_a_warning_and_the_plan_recor
     assert (tiling["backend"], tiling["requested_backend"]) == ("tifffile", "tifffile")
 
 
+def test_a_plan_yaml_replays_with_the_readers_it_names_whatever_hs2p_s_record_of_them_holds(tmp_path):
+    """A plan.yaml holds hs2p's ``requested_backend`` and ``requested_mask_backend``, its
+    record of ``backend`` and ``mask_backend``. The record is not a setting: the replay
+    reads the slides and masks with the readers ``backend`` and ``mask_backend`` name."""
+    from soma.pipeline.cohort_prediction import cohort_prediction_kwargs
+
+    bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=_masked_recipe())
+    _rebuild(tmp_path, bundle, _slides(tmp_path))
+    plan = yaml.safe_load((tmp_path / "out" / "plan.yaml").read_text())
+    plan["predict"]["output_dir"] = str(tmp_path / "replayed")
+    plan["extraction"]["tiling"].update(requested_backend="openslide", requested_mask_backend="pil")
+
+    predicted = soma.predict_cohort(**cohort_prediction_kwargs(plan))
+
+    assert list(predicted["run"].frame["sample_id"]) == ["s0", "s1"]
+    tiling = yaml.safe_load((tmp_path / "replayed" / "plan.yaml").read_text())["extraction"]["tiling"]
+    assert tiling["backend"] == tiling["requested_backend"] == "tifffile"
+    assert tiling["mask_backend"] == tiling["requested_mask_backend"] == "tifffile"
+
+
 def test_features_or_extraction_with_a_source_is_refused(tmp_path):
     bundle = save_set_bundle(tmp_path / "run" / "bundle", recipe=feature_recipe())
     records = _records(tmp_path / "records.csv", ["a"])

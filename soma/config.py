@@ -24,11 +24,12 @@ from typing import Any, get_args, get_origin
 import numpy as np
 import slide2vec
 import yaml
+from hs2p import TilingConfig
 
 from soma._internal.atomic_io import atomic_write_text
 from soma._internal.editable import SEALED, Editable
 from soma.extract.cache.options import CacheOptions
-from soma.extract.preprocessing import held_extraction, is_annotation_sampling
+from soma.extract.preprocessing import held_extraction, is_annotation_sampling, without_requested_backends
 from soma.models.encoders import EncoderLeaf
 from soma.registry import Component
 
@@ -328,8 +329,16 @@ class ExperimentConfig(Editable):
         return cls.from_dict(_merged(data, overrides or {}))
 
     def to_dict(self) -> dict[str, Any]:
-        """The config as YAML-safe primitives, every field written."""
-        return plain(self)
+        """The config as YAML-safe primitives, every field written but hs2p's record of
+        the tiling's readers (:func:`~soma.extract.preprocessing.without_requested_backends`)."""
+        data = plain(self)
+        # A section edited in Python may be a partial mapping, which ``from_dict`` completes.
+        features = data["features"]
+        extraction = features.get("extraction") if isinstance(features, Mapping) else None
+        tiling = extraction.get("tiling") if isinstance(extraction, Mapping) else None
+        if isinstance(tiling, Mapping):
+            extraction["tiling"] = without_requested_backends(tiling)
+        return data
 
     def to_yaml(self, path: str | Path | None = None) -> str:
         """The config as YAML; written to ``path`` (atomically) when given."""
@@ -349,12 +358,16 @@ def hydrate(cls: type, data: Any, where: str = "") -> Any:
     A field typed as a dataclass (soma's, slide2vec's or hs2p's) is built from a mapping,
     a :class:`Component` from a name or a ``{name, params}`` mapping, a tuple from a list;
     anything else is passed as given and the dataclass validates it. An unknown key raises.
+    An hs2p tiling drops hs2p's record of its readers
+    (:func:`~soma.extract.preprocessing.without_requested_backends`).
     """
     if isinstance(data, cls):
         return data
     where = where or cls.__name__
     if not isinstance(data, Mapping):
         raise TypeError(f"{where} must be a mapping, got {type(data).__name__}")
+    if cls is TilingConfig:
+        data = without_requested_backends(data)
     hints = typing.get_type_hints(cls)
     names = [f.name for f in dataclasses.fields(cls) if f.init]
     unknown = sorted(set(data) - set(names))
