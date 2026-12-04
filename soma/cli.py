@@ -1561,6 +1561,12 @@ def _cmd_adopt_tilings(args: argparse.Namespace) -> int:
                 "  refused (their features, or the tile features they were built from, do not "
                 f"match the current tiling): {_some(entry.refused)}"
             )
+        if entry.stale:
+            print(
+                "  stale (they record another tiling than the current one; a run refuses them, "
+                "cache.on_identity_mismatch: reextract extracts them again): "
+                f"{_some(entry.stale)}"
+            )
     return 0
 
 

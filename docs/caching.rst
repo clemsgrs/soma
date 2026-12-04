@@ -349,8 +349,10 @@ the old one. For example, adding slides to a cohort tiles every slide again and
 rewrites every artifact, with the same tiles for the slides already there.
 
 The command prints, for each entry, how many samples it stamped, listed and refused.
-A run still refuses the samples that were not stamped:
-``on_identity_mismatch: reextract`` extracts them again.
+It also names the stale samples: they already record another tiling than the current
+one, so the command leaves them as they are. A run still refuses the samples that
+were not stamped, and the stale ones: ``on_identity_mismatch: reextract`` extracts
+them again.
 
 The reader is checked where a tile or hierarchical sidecar names it, under
 ``backend``: the sample is refused when the sidecar names another reader than the

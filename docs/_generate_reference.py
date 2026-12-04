@@ -317,8 +317,9 @@ def build_cli_rst() -> str:
            than its tiling. A sample tiled again after its features were
            extracted is listed, and stamped only with ``--include-retiled``. An
            existing record is never changed. It prints, for each entry, how many
-           samples it stamped, listed and refused. The same in Python:
-           :func:`soma.extract.adopt_tilings`. See
+           samples it stamped, listed and refused, and names the samples that
+           already record another tiling (a run refuses them). The same in
+           Python: :func:`soma.extract.adopt_tilings`. See
            :ref:`tiling-record`.
 
         Benchmarking commands
