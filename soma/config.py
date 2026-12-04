@@ -332,9 +332,12 @@ class ExperimentConfig(Editable):
         """The config as YAML-safe primitives, every field written but hs2p's record of
         the tiling's readers (:func:`~soma.extract.preprocessing.without_requested_backends`)."""
         data = plain(self)
-        extraction = data["features"]["extraction"]
-        if extraction["tiling"] is not None:
-            extraction["tiling"] = without_requested_backends(extraction["tiling"])
+        # A section edited in Python may be a partial mapping, which ``from_dict`` completes.
+        features = data["features"]
+        extraction = features.get("extraction") if isinstance(features, Mapping) else None
+        tiling = extraction.get("tiling") if isinstance(extraction, Mapping) else None
+        if isinstance(tiling, Mapping):
+            extraction["tiling"] = without_requested_backends(tiling)
         return data
 
     def to_yaml(self, path: str | Path | None = None) -> str:

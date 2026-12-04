@@ -247,6 +247,25 @@ def test_an_edited_reader_is_the_one_hs2p_tiles_with(tmp_path: Path, reader: str
     assert getattr(tiling, reader) == getattr(tiling, f"requested_{reader}") == "tifffile"
 
 
+# ``revalidated`` (``check``, ``resolve``) reads a config edited in Python back from its dump.
+
+
+def test_an_extraction_assigned_as_a_mapping_without_a_tiling_reads_back(tmp_path: Path):
+    config = ExperimentConfig.from_yaml(_write_yaml(tmp_path, ANNOTATED_SEGMENTATION))
+    config.features.extraction = {"adaptive_batching": False}
+
+    extraction = ExperimentConfig.from_dict(config.to_dict()).features.extraction
+
+    assert extraction.adaptive_batching is False and extraction.tiling is None
+
+
+def test_features_assigned_as_a_mapping_without_an_extraction_read_back(tmp_path: Path):
+    config = ExperimentConfig.from_yaml(_write_yaml(tmp_path, ANNOTATED_SEGMENTATION))
+    config.features = {"encoder": "uni2"}
+
+    assert ExperimentConfig.from_dict(config.to_dict()).features.encoder.name == "uni2"
+
+
 def test_overrides_merge_into_the_yaml_sections(tmp_path: Path):
     path = _write_yaml(tmp_path, ANNOTATED_SEGMENTATION)
     config = ExperimentConfig.from_yaml(
