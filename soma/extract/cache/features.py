@@ -41,6 +41,7 @@ from soma.extract.cache.tiling_record import (
     TILING_RECORD_METADATA_KEY,
     TilingCheck,
     checked_metadata,
+    patient_tiling_check,
     record_tilings,
 )
 from soma.extract.cache.io import (
@@ -706,6 +707,7 @@ def _resolve_cache(
             existing = checked_metadata(
                 existing,
                 cache_dir=cache_dir,
+                cache_kind=cache_kind,
                 cache_ids=cache_ids,
                 cache_stem_by_id=cache_stem_by_id,
                 identity_key=lambda cache_id: (
@@ -902,6 +904,7 @@ def resolve_slide_cache(
     complete_state: str = "hit",
     validate_payloads: bool = False,
     feature_identity: FeatureIdentityCheck | None = None,
+    tiling: TilingCheck | None = None,
 ) -> FeatureCacheResolution:
     tile_dependency_signature = {
         "tile_encoder_name": str(tile_encoder_name),
@@ -940,6 +943,7 @@ def resolve_slide_cache(
         complete_state=complete_state,
         validate_payloads=validate_payloads,
         feature_identity=feature_identity,
+        tiling=tiling,
     )
 
 
@@ -959,6 +963,7 @@ def resolve_patient_cache(
     complete_state: str = "hit",
     validate_payloads: bool = False,
     feature_identity: FeatureIdentityCheck | None = None,
+    tiling: TilingCheck | None = None,
 ) -> FeatureCacheResolution:
     tile_dependency_signature = {
         "tile_encoder_name": str(tile_encoder_name),
@@ -997,6 +1002,7 @@ def resolve_patient_cache(
         complete_state=complete_state,
         validate_payloads=validate_payloads,
         feature_identity=feature_identity,
+        tiling=patient_tiling_check(images, tiling) if tiling is not None else None,
     )
 
 

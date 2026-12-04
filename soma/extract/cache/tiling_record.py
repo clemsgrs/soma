@@ -74,10 +74,36 @@ def tiling_record(tiling_result: Any, *, reader: str) -> dict[str, str]:
     return {"tiles": digest.hexdigest()[:16], "reader": str(reader)}
 
 
+def patient_tiling_check(images: Any, check: TilingCheck) -> TilingCheck:
+    """``check`` for a patient entry: the record of each patient combines the records of
+    its slides, sorted, as its signature combines theirs.
+
+    ``tiles`` digests the slides' tile digests; ``reader`` is their one reader, or each
+    slide's reader joined by ``+`` in the same order when they differ. A patient none of
+    whose slides soma tiled records nothing.
+    """
+    by_patient: dict[str, list[dict[str, str]]] = {}
+    for sample in images:
+        record = check.records.get(str(sample.sample_id))
+        if sample.patient_id is not None and record is not None:
+            by_patient.setdefault(str(sample.patient_id), []).append(record)
+    combined = {}
+    for patient_id, records in by_patient.items():
+        ordered = sorted(records, key=lambda record: (record["tiles"], record["reader"]))
+        tiles = json.dumps([record["tiles"] for record in ordered])
+        readers = [record["reader"] for record in ordered]
+        combined[patient_id] = {
+            "tiles": hashlib.sha256(tiles.encode("utf-8")).hexdigest()[:16],
+            "reader": readers[0] if len(set(readers)) == 1 else "+".join(readers),
+        }
+    return TilingCheck(records=combined, on_mismatch=check.on_mismatch)
+
+
 def checked_metadata(
     existing: dict[str, Any],
     *,
     cache_dir: Path,
+    cache_kind: str,
     cache_ids: Sequence[str],
     cache_stem_by_id: Mapping[str, str],
     identity_key: Callable[[str], str],
@@ -105,13 +131,14 @@ def checked_metadata(
             stale[str(cache_id)] = (recorded.get(key), current)
     if not stale:
         return existing
+    counted = _count(len(stale), "patient" if cache_kind == "patient" else "sample")
     summary = (
-        f"Feature cache at {cache_dir} holds {_samples(len(stale))} whose tiling changed since "
-        f"their features were extracted, so their features would be paired with tiles they "
-        f"were not computed from: {_changes(stale)}."
+        f"Feature cache at {cache_dir} holds {counted} whose tiling changed since their "
+        f"features were extracted, so their features would be paired with tiles they were "
+        f"not computed from: {_changes(stale)}."
     )
     if check.on_mismatch == "reextract":
-        logger.warning("%s Extracting %s again (cache.on_identity_mismatch).", summary, _samples(len(stale)))
+        logger.warning("%s Extracting %s again (cache.on_identity_mismatch).", summary, counted)
         stale_keys = {identity_key(cache_id) for cache_id in stale}
         return {
             **existing,
@@ -161,5 +188,5 @@ def _names(ids: Sequence[str]) -> str:
     return named if len(ids) <= _NAMED else f"{named} and {len(ids) - _NAMED} more"
 
 
-def _samples(count: int) -> str:
-    return f"{count} sample" if count == 1 else f"{count} samples"
+def _count(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"

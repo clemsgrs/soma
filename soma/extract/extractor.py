@@ -583,6 +583,7 @@ class _PooledFeatureExtractor:
                             resolved_output_variant=resolved_output_variant,
                             runtime_output_variant=runtime_output_variant,
                             num_gpus=effective_num_gpus,
+                            tiling=tiling,
                         )
                     else:
                         store = self._extract_slide_cached(
@@ -599,6 +600,7 @@ class _PooledFeatureExtractor:
                             resolved_output_variant=resolved_output_variant,
                             runtime_output_variant=runtime_output_variant,
                             num_gpus=effective_num_gpus,
+                            tiling=tiling,
                         )
 
                 if level != "patient":
@@ -1194,6 +1196,7 @@ class _PooledFeatureExtractor:
         resolved_output_variant: str,
         runtime_output_variant: str | None,
         num_gpus: int | None,
+        tiling: TilingCheck,
     ) -> CachedSetSource:
         tile_encoder_name = str(encoder_info["tile_encoder"])
         tile_dependency_output = resolve_tile_dependency_output(
@@ -1222,6 +1225,7 @@ class _PooledFeatureExtractor:
             backend_provenance=backend_provenance,
             validate_payloads=self._cache.validate_payloads,
             feature_identity=tile_identity,
+            tiling=tiling,
         )
         slide_cache = resolve_slide_cache(
             cache_root=cache_root,
@@ -1237,6 +1241,7 @@ class _PooledFeatureExtractor:
             backend_provenance=backend_provenance,
             validate_payloads=self._cache.validate_payloads,
             feature_identity=slide_identity,
+            tiling=tiling,
         )
         self._write_cache_marker(feature_dir, cache_resolution=slide_cache)
         if tile_cache.complete and slide_cache.complete:
@@ -1286,6 +1291,7 @@ class _PooledFeatureExtractor:
                 complete_state="populated",
                 validate_payloads=self._cache.validate_payloads,
                 feature_identity=tile_identity,
+                tiling=tiling,
             )
 
         self._populate_slide_cache(
@@ -1312,6 +1318,7 @@ class _PooledFeatureExtractor:
             complete_state="populated",
             validate_payloads=self._cache.validate_payloads,
             feature_identity=slide_identity,
+            tiling=tiling,
         )
         self._write_cached_process_list(feature_dir, cache_resolution=refreshed)
         self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=refreshed)
@@ -1333,6 +1340,7 @@ class _PooledFeatureExtractor:
         resolved_output_variant: str,
         runtime_output_variant: str | None,
         num_gpus: int | None,
+        tiling: TilingCheck,
     ) -> CachedSetSource:
         tile_encoder_name = str(encoder_info["tile_encoder"])
         tile_dependency_output = resolve_tile_dependency_output(
@@ -1361,6 +1369,7 @@ class _PooledFeatureExtractor:
             backend_provenance=backend_provenance,
             validate_payloads=self._cache.validate_payloads,
             feature_identity=tile_identity,
+            tiling=tiling,
         )
         patient_cache = resolve_patient_cache(
             cache_root=cache_root,
@@ -1376,6 +1385,7 @@ class _PooledFeatureExtractor:
             backend_provenance=backend_provenance,
             validate_payloads=self._cache.validate_payloads,
             feature_identity=patient_identity,
+            tiling=tiling,
         )
         self._write_cache_marker(feature_dir, cache_resolution=patient_cache)
         if tile_cache.complete and patient_cache.complete:
@@ -1422,6 +1432,7 @@ class _PooledFeatureExtractor:
             complete_state="populated",
             validate_payloads=self._cache.validate_payloads,
             feature_identity=tile_identity,
+            tiling=tiling,
         )
         self._populate_patient_cache(
             patient_cache=patient_cache,
@@ -1447,6 +1458,7 @@ class _PooledFeatureExtractor:
             complete_state="populated",
             validate_payloads=self._cache.validate_payloads,
             feature_identity=patient_identity,
+            tiling=tiling,
         )
         self._write_cached_process_list(feature_dir, cache_resolution=refreshed)
         self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=refreshed)

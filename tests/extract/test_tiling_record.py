@@ -34,6 +34,7 @@ from soma.extract.cache import CACHE_METADATA_NAME, TILING_RECORD_METADATA_KEY, 
 from soma.testing import synthetic_cohort
 from tests.e2e.synthetic import write_coordinates_artifact
 from tests.extraction_configs import extraction, tissue_masks
+from tests.patient_encoders import FAKE_PATIENT_ENCODER
 from tests.whole_slides import TIFFFILE, write_mask
 
 #: The side of a synthetic slide, in pixels.
@@ -328,3 +329,44 @@ def test_reextract_records_a_sample_whose_tiles_are_gone_as_without_tiles(tmp_pa
     capsys.readouterr()
     assert list(_extract(images, tmp_path).empty_feature_samples) == ["slide01"]
     assert "✓ feature cache hit" in capsys.readouterr().out
+
+
+def _patient_of(slides: pd.DataFrame, sample_id: str) -> str:
+    return str(slides.set_index("sample_id").loc[sample_id, "patient_id"])
+
+
+@pytest.mark.parametrize("encoder", ["fake-slide", FAKE_PATIENT_ENCODER])
+def test_a_slide_or_patient_entry_built_from_a_retiled_slide_is_refused(tmp_path, slides, encoder):
+    """The slide or patient entry is refused even when the tile entry it is built from
+    already holds the new tiling: each entry records the tiling of its own features."""
+    images = _cohort(tmp_path, slides)
+    _extract(images, tmp_path, encoder=encoder)
+    _retile(tmp_path, images, "slide01", rows=(0, SIDE // 2))
+    _extract(images, tmp_path, on_identity_mismatch="reextract")  # the tile entry only
+
+    with pytest.raises(CacheTilingMismatch) as refused:
+        _extract(images, tmp_path, encoder=encoder)
+
+    if encoder == FAKE_PATIENT_ENCODER:  # a patient with one re-tiled slide is stale
+        assert "1 patient whose tiling changed" in str(refused.value)
+        assert f"tile set changed: {_patient_of(slides, 'slide01')}" in str(refused.value)
+    else:
+        assert "1 sample whose tiling changed" in str(refused.value)
+        assert "tile set changed: slide01" in str(refused.value)
+
+
+@pytest.mark.parametrize("encoder", ["fake-slide", FAKE_PATIENT_ENCODER])
+def test_reextract_aggregates_the_stale_slides_and_patients_again(tmp_path, slides, encoder, capsys):
+    images = _cohort(tmp_path, slides)
+    before = _extract(images, tmp_path, encoder=encoder)
+    retiled_id = "slide01" if encoder == "fake-slide" else _patient_of(slides, "slide01")
+    unchanged = {sid: before.load(sid).clone() for sid in before.sample_ids}
+    _retile(tmp_path, images, "slide01", rows=(0, SIDE // 2))
+
+    after = _extract(images, tmp_path, encoder=encoder, on_identity_mismatch="reextract")
+
+    changed = sorted(sid for sid in after.sample_ids if not torch.equal(after.load(sid), unchanged[sid]))
+    assert changed == [retiled_id]
+    capsys.readouterr()
+    _extract(images, tmp_path, encoder=encoder)  # every entry records the current tilings
+    assert "✗ feature cache" not in capsys.readouterr().out
