@@ -16,6 +16,7 @@ tile set.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -487,6 +488,32 @@ def test_adopt_tilings_refuses_a_slide_or_patient_built_from_refused_tile_featur
     assert (entry.stamped, entry.listed, entry.refused) == (stamped, (), (refused_id,))
     records = json.loads((entry.cache_dir / CACHE_METADATA_NAME).read_text())[TILING_RECORD_METADATA_KEY]
     assert sorted(records) == sorted(stamped)
+
+
+@pytest.mark.parametrize("encoder", ["fake-slide", FAKE_PATIENT_ENCODER])
+def test_adopt_tilings_lists_a_slide_or_patient_built_from_listed_tile_features(tmp_path, slides, encoder):
+    """slide01's tile features are older than its tiling, as when they were extracted
+    before a re-tile that kept their count, while the slide or patient embedding was built
+    after it. The embedding comes from those tile features, so it is listed with them,
+    although it is not older than the tiling: stamped, it would stay a hit when
+    ``reextract`` extracts the tile features again."""
+    images = _cohort(tmp_path, slides)
+    _extract(images, tmp_path, encoder=encoder)
+    _as_written_before_tiling_records(tmp_path)
+    (tile_payload,) = (tmp_path / "cache").rglob("tile_embeddings/slide01.pt")
+    older = tile_payload.stat().st_mtime_ns - 3600 * 10**9
+    os.utime(tile_payload, ns=(older, older))
+    kind = "slide" if encoder == "fake-slide" else "patient"
+    listed_id = "slide01" if kind == "slide" else _patient_of(slides, "slide01")
+
+    strict = _adopt(images, tmp_path, encoder=encoder)
+
+    assert strict["tile"].listed == ("slide01",)
+    assert (strict[kind].listed, strict[kind].refused) == ((listed_id,), ())
+    records = json.loads((strict[kind].cache_dir / CACHE_METADATA_NAME).read_text())[TILING_RECORD_METADATA_KEY]
+    assert listed_id not in records
+    retiled = _adopt(images, tmp_path, encoder=encoder, include_retiled=True)
+    assert (retiled[kind].stamped, retiled[kind].listed, retiled[kind].refused) == ((listed_id,), (), ())
 
 
 def test_adopt_tilings_refuses_a_tiling_cache_that_is_not_a_complete_hit(tmp_path, slides, encoded):

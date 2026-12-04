@@ -336,8 +336,9 @@ never changes an existing record. A sample is stamped when two checks pass:
 A sample that fails check 1 is refused: its features came from another tile set. A
 slide or patient is refused too when a slide it was built from is refused in the tile
 entry. A sample that fails only check 2 is listed: its slide was tiled again after its
-features were extracted. Add ``--include-retiled`` (``include_retiled=True``) to
-stamp the listed samples too. Use it only when you know that the new tiling holds the
+features were extracted. A slide or patient is listed too when a slide it was built
+from is listed in the tile entry. Add ``--include-retiled`` (``include_retiled=True``)
+to stamp the listed samples too. Use it only when you know that the new tiling holds the
 same tiles as the old one. For example, adding slides to a cohort tiles every slide
 again and rewrites every artifact, with the same tiles for the slides already there.
 

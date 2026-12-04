@@ -79,7 +79,8 @@ class TilingAdoption:
 
     Only samples with a signature and no tiling record are looked at. ``stamped`` now
     record their current tiling. ``listed`` passed the tile-count check, but their tiling
-    is newer than their features: they are stamped only with ``include_retiled``.
+    is newer than their features, or, in a slide or patient entry, they were built from
+    tile features that were listed: they are stamped only with ``include_retiled``.
     ``refused`` have features computed from another number of tiles, or, in a slide or
     patient entry, built from tile features that were refused: they are never stamped.
     """
@@ -165,6 +166,7 @@ def adopt_tiling_records(
     *,
     include_retiled: bool = False,
     tiles_refused: Collection[str] = (),
+    tiles_listed: Collection[str] = (),
 ) -> TilingAdoption | None:
     """Stamp the current tiling record on the samples of an entry that have a signature
     and no record, where their features can be tied to it; None for an absent entry.
@@ -173,9 +175,10 @@ def adopt_tiling_records(
     recorded without tiles counts 0), the count equals its tiling's, and (2) its tiling's
     artifacts are not newer than its features. A sample failing (1) is refused, and so is
     a slide or patient of ``tiles_refused``: its embedding was built from tile features
-    the tile entry refused. A sample failing (2) only is listed, and stamped with
-    ``include_retiled``. An existing record is never changed. Every stamp is written in
-    one metadata update.
+    the tile entry refused. A sample failing (2) only is listed, and so is a slide or
+    patient of ``tiles_listed`` (built from tile features the tile entry listed); both
+    are stamped with ``include_retiled``. An existing record is never changed. Every
+    stamp is written in one metadata update.
     """
     if resolution.tiling_records is None or not resolution.metadata_path.is_file():
         return None
@@ -206,7 +209,7 @@ def adopt_tiling_records(
             retiled = max(artifact_times, default=0) > payload.stat().st_mtime_ns
         if not same_count or cache_id in tiles_refused:
             refused.append(cache_id)
-        elif retiled and not include_retiled:
+        elif (retiled or cache_id in tiles_listed) and not include_retiled:
             listed.append(cache_id)
         else:
             stamped.append(cache_id)
