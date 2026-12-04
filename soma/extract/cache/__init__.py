@@ -89,6 +89,12 @@ from soma.extract.cache.tiling import (
     write_tiling_cache_payload,
     write_tiling_cache_stub,
 )
+from soma.extract.cache.tiling_record import (
+    TILING_RECORD_METADATA_KEY,
+    CacheTilingMismatch,
+    TilingCheck,
+    tiling_record,
+)
 from soma.extract.cache.compute_key import compute_cache_key
 from soma.extract.cache.features import (
     _build_dense_cache_metadata,
@@ -117,6 +123,10 @@ from soma.extract.cache.features import (
 __all__ = [
     "CacheFeatureIdentityMismatch",
     "CacheGeometryMismatch",
+    "CacheTilingMismatch",
+    "TILING_RECORD_METADATA_KEY",
+    "TilingCheck",
+    "tiling_record",
     "FEATURE_IDENTITY_METADATA_KEY",
     "FeatureIdentityCheck",
     "GEOMETRY_METADATA_KEY",

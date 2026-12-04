@@ -1,0 +1,330 @@
+"""A feature entry is tied to the tiling its features came from.
+
+Each sample of a tile, hierarchical, slide or patient entry records which pixels were
+read (a digest of its tile coordinates and read geometry) and which slide reader read
+them. A tiling made again under the same cache key can hold other tiles, or have been
+read by another reader: the features in the entry would then be paired with tiles they
+were not computed from. Such a sample is stale, and follows
+``cache.on_identity_mismatch``.
+
+These scenarios tile and extract synthetic slides with the weight-free encoders. Each
+slide is tiled with a tissue mask under ``precomputed_mask``: rewriting a mask in place
+and deleting the tiling entry tiles the slide again under the same key, with another
+tile set.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import hs2p.wsi.reader as hs2p_reader
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+from slide2vec import ExecutionOptions
+from slide2vec.encoders.registry import encoder_registry
+
+import soma
+from soma.config import CacheOptions
+from soma.data import ImageManifest
+from soma.extract.cache import CACHE_METADATA_NAME, TILING_RECORD_METADATA_KEY, CacheTilingMismatch
+from soma.testing import synthetic_cohort
+from tests.e2e.synthetic import write_coordinates_artifact
+from tests.extraction_configs import extraction, tissue_masks
+from tests.whole_slides import TIFFFILE, write_mask
+
+#: The side of a synthetic slide, in pixels.
+SIDE = 384
+
+
+@pytest.fixture(autouse=True)
+def cpu_only(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+
+
+@pytest.fixture
+def encoded(monkeypatch) -> list[int]:
+    """The size of each batch of tiles the ``fake`` encoder encodes."""
+    seen: list[int] = []
+    fake = encoder_registry.require("fake")
+    original = fake.encode_tiles
+
+    def counting(self, batch):
+        seen.append(int(batch.shape[0]))
+        return original(self, batch)
+
+    monkeypatch.setattr(fake, "encode_tiles", counting)
+    return seen
+
+
+@pytest.fixture(scope="module")
+def slides(tmp_path_factory) -> pd.DataFrame:
+    """Four synthetic slides (a tissue disc on a light background); two per patient."""
+    records, _ = synthetic_cohort(tmp_path_factory.mktemp("cohort"), n=4)
+    return pd.read_csv(records)[["sample_id", "image_path", "patient_id"]]
+
+
+def _write_tissue(path: Path, *, rows: tuple[int, int] = (0, SIDE)) -> Path:
+    """A tissue mask of the slide's side: tissue (1) in ``rows``, background elsewhere."""
+    raster = np.zeros((SIDE, SIDE), dtype=np.uint8)
+    raster[rows[0] : rows[1]] = 1
+    return write_mask(path, raster)
+
+
+def _cohort(root: Path, slides: pd.DataFrame, sample_ids=None) -> ImageManifest:
+    """The slides of ``sample_ids`` (all by default), each with a tissue mask over the
+    whole slide, written under ``root / "masks"``."""
+    rows = slides if sample_ids is None else slides[slides["sample_id"].isin(sample_ids)]
+    rows = rows.reset_index(drop=True)
+    (root / "masks").mkdir(parents=True, exist_ok=True)
+    rows["mask_path"] = [str(_write_tissue(root / "masks" / f"{sid}.tif")) for sid in rows["sample_id"]]
+    return ImageManifest.from_frame(rows)
+
+
+def _extract(
+    images: ImageManifest,
+    root: Path,
+    *,
+    encoder: str = "fake",
+    on_identity_mismatch: str = "error",
+    method: str = "precomputed_mask",
+    tiling_fields: dict | None = None,
+    **fields,
+):
+    """``soma.extract`` of ``images`` on the CPU into the cache under ``root``, each slide
+    tiled with its tissue mask (unless ``method`` says otherwise) in 32 px tiles at
+    0.5 µm/px, read with tifffile unless ``tiling_fields`` names other readers."""
+    return soma.extract(
+        images,
+        encoder=encoder,
+        extraction=extraction(
+            0.5,
+            32,
+            method=method,
+            masks=tissue_masks(0.5),
+            tiling_fields=tiling_fields or TIFFFILE,
+            **fields,
+        ),
+        execution=ExecutionOptions(
+            num_gpus=1, num_workers_per_gpu=0, num_preprocessing_workers=0, precision="fp32", batch_size=256
+        ),
+        cache=CacheOptions(root_dir=root / "cache", on_identity_mismatch=on_identity_mismatch),
+        output_dir=root / "out",
+    )
+
+
+def _retile(root: Path, images: ImageManifest, sample_id: str, *, rows: tuple[int, int]) -> None:
+    """Give ``sample_id`` another tile set under the same key: its mask is rewritten in
+    place with tissue in ``rows`` only, and the tiling entry is deleted, so the next run
+    tiles every slide again."""
+    _write_tissue(Path(images[sample_id].mask_path), rows=rows)
+    shutil.rmtree(root / "cache" / "tiling")
+
+
+def _tile_origins(root: Path) -> dict[str, tuple[list[int], list[int]]]:
+    """Each sample's tile origins in the tiling entry: ``(x, y)``."""
+    tiles = {}
+    for meta in (root / "cache" / "tiling").glob("*/artifacts/*.coordinates.meta.json"):
+        sample_id = json.loads(meta.read_text())["provenance"]["sample_id"]
+        coordinates = np.load(meta.with_name(meta.name.replace(".meta.json", ".npz")))
+        tiles[sample_id] = (coordinates["x"].tolist(), coordinates["y"].tolist())
+    return tiles
+
+
+def _as_written_before_tiling_records(root: Path, kind: str) -> None:
+    """Remove the tiling records of the ``kind`` entries under ``root``, as an entry
+    written before feature entries recorded them."""
+    for path in (root / "cache" / kind).glob(f"*/{CACHE_METADATA_NAME}"):
+        metadata = json.loads(path.read_text())
+        metadata.pop(TILING_RECORD_METADATA_KEY, None)
+        path.write_text(json.dumps(metadata))
+
+
+def _mask_readers(root: Path) -> dict[str, str]:
+    """The mask reader each sample's tiling in the tiling entry records."""
+    readers = {}
+    for meta in (root / "cache" / "tiling").glob("*/artifacts/*.coordinates.meta.json"):
+        provenance = json.loads(meta.read_text())["provenance"]
+        readers[provenance["sample_id"]] = provenance["mask_backend"]
+    return readers
+
+
+def _auto_resolves_to(monkeypatch, reader: str) -> None:
+    """Make hs2p's ``auto`` resolve every slide and mask to ``reader``, as another
+    environment would (another reader installed, or another hs2p)."""
+    monkeypatch.setattr(hs2p_reader, "AUTO_BACKEND_ORDER", (reader,))
+
+
+#: Slides read under ``auto``; masks read by tifffile.
+AUTO_SLIDES = {"backend": "auto", "mask_backend": "tifffile"}
+#: Slides read by tifffile; masks read under ``auto``.
+AUTO_MASKS = {"backend": "tifffile", "mask_backend": "auto"}
+
+
+#: The extraction settings of each pooled entry kind a tile encoder fills.
+KINDS = {"tile": {}, "hierarchical": {"region_tile_multiple": 2}}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_sample_tiled_again_with_another_tile_set_is_refused(tmp_path, slides, kind):
+    images = _cohort(tmp_path, slides)
+    _extract(images, tmp_path, **KINDS[kind])
+    _retile(tmp_path, images, "slide01", rows=(0, SIDE // 2))
+
+    with pytest.raises(CacheTilingMismatch) as refused:
+        _extract(images, tmp_path, **KINDS[kind])
+
+    message = str(refused.value)
+    assert "1 sample" in message
+    assert "tile set changed: slide01" in message
+    for other in ("slide00", "slide02", "slide03"):
+        assert other not in message
+
+
+def test_a_sample_read_by_another_slide_reader_is_refused_with_both_readers_named(
+    tmp_path, slides, monkeypatch
+):
+    """Under ``auto``, the tiling is made again when a slide resolves to another reader.
+    The tiles are the same, but the features were computed from other reads."""
+    images = _cohort(tmp_path, slides, ["slide00", "slide01"])
+    _auto_resolves_to(monkeypatch, "cucim")
+    _extract(images, tmp_path, tiling_fields=AUTO_SLIDES)
+    tiles_before = _tile_origins(tmp_path)
+
+    _auto_resolves_to(monkeypatch, "asap")
+    with pytest.raises(CacheTilingMismatch) as refused:
+        _extract(images, tmp_path, tiling_fields=AUTO_SLIDES)
+
+    assert _tile_origins(tmp_path) == tiles_before  # tiled again, with the same tiles
+    message = str(refused.value)
+    assert "2 samples" in message
+    assert "slide reader cucim → asap: slide00, slide01" in message
+    assert "tile set" not in message
+
+
+def test_a_mask_read_by_another_reader_with_the_same_tiles_is_a_hit(tmp_path, slides, monkeypatch, encoded):
+    """The mask reader matters only through the tiles it selects, which the record covers."""
+    images = _cohort(tmp_path, slides, ["slide00", "slide01"])
+    _auto_resolves_to(monkeypatch, "cucim")
+    _extract(images, tmp_path, tiling_fields=AUTO_MASKS)
+    tiles_before = _tile_origins(tmp_path)
+    encoded.clear()
+
+    _auto_resolves_to(monkeypatch, "asap")
+    source = _extract(images, tmp_path, tiling_fields=AUTO_MASKS)
+
+    assert _mask_readers(tmp_path) == {"slide00": "asap", "slide01": "asap"}  # tiled again
+    assert _tile_origins(tmp_path) == tiles_before
+    assert encoded == []
+    assert sorted(source.sample_ids) == ["slide00", "slide01"]
+
+
+def test_reextract_extracts_the_stale_samples_only(tmp_path, slides, encoded, caplog):
+    images = _cohort(tmp_path, slides)
+    _extract(images, tmp_path)
+    _retile(tmp_path, images, "slide01", rows=(0, SIDE // 2))
+    encoded.clear()
+
+    with caplog.at_level("WARNING"):
+        source = _extract(images, tmp_path, on_identity_mismatch="reextract")
+
+    assert sum(encoded) == len(_tile_origins(tmp_path)["slide01"][0])
+    assert source.load("slide01").shape[0] == sum(encoded)
+    assert sorted(source.sample_ids) == ["slide00", "slide01", "slide02", "slide03"]
+    (warning,) = [record.getMessage() for record in caplog.records if "tiling changed" in record.getMessage()]
+    assert "1 sample whose tiling changed" in warning and "tile set changed: slide01" in warning
+    encoded.clear()
+    _extract(images, tmp_path)  # every sample records its current tiling: a full hit
+    assert encoded == []
+
+
+def test_a_failed_reextraction_leaves_the_stale_samples_unsigned(tmp_path, slides, encoded, monkeypatch):
+    images = _cohort(tmp_path, slides)
+    _extract(images, tmp_path)
+    _retile(tmp_path, images, "slide01", rows=(0, SIDE // 2))
+    fake = encoder_registry.require("fake")
+    with monkeypatch.context() as patch:
+        patch.setattr(fake, "encode_tiles", lambda self, batch: (_ for _ in ()).throw(RuntimeError("interrupted")))
+        with pytest.raises(Exception, match="interrupted"):
+            _extract(images, tmp_path, on_identity_mismatch="reextract")
+    encoded.clear()
+
+    _extract(images, tmp_path)  # not refused: slide01 is unsigned, so a miss
+
+    assert sum(encoded) == len(_tile_origins(tmp_path)["slide01"][0])
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_an_entry_written_before_tiling_records_is_refused(tmp_path, slides, kind):
+    images = _cohort(tmp_path, slides, ["slide00", "slide01"])
+    _extract(images, tmp_path, **KINDS[kind])
+    _as_written_before_tiling_records(tmp_path, kind)
+
+    with pytest.raises(CacheTilingMismatch) as refused:
+        _extract(images, tmp_path, **KINDS[kind])
+
+    assert "2 samples" in str(refused.value)
+    assert "no tiling record: slide00, slide01" in str(refused.value)
+
+
+def test_samples_with_supplied_coordinates_keep_reusing_their_entries(tmp_path, slides, encoded):
+    """A supplied artifact is hashed whole into the sample's identity, so its entry is tied
+    to its tiles already: it records no tiling, and an entry written before records is a
+    hit."""
+    rows = slides[slides["sample_id"].isin(["slide00", "slide01"])].reset_index(drop=True)
+    rows["coordinates_path"] = [
+        str(
+            write_coordinates_artifact(
+                tmp_path / "coordinates",
+                sample_id=row.sample_id,
+                image_path=Path(row.image_path),
+                x=np.array([0, 32, 64]),
+                y=np.zeros(3, dtype=int),
+                tile_size_px=32,
+                slide_size=SIDE,
+            )
+        )
+        for row in rows.itertuples()
+    ]
+    images = ImageManifest.from_frame(rows)
+    _extract(images, tmp_path, method="otsu")
+    _as_written_before_tiling_records(tmp_path, "tile")
+    encoded.clear()
+
+    source = _extract(images, tmp_path, method="otsu")
+
+    assert encoded == []
+    assert source.load("slide00").shape[0] == 3
+
+
+def test_a_sample_recorded_without_tiles_that_now_has_tiles_is_stale(tmp_path, slides):
+    images = _cohort(tmp_path, slides, ["slide00", "slide01"])
+    _write_tissue(Path(images["slide01"].mask_path), rows=(0, 0))
+    first = _extract(images, tmp_path)
+    assert list(first.empty_feature_samples) == ["slide01"]
+    _retile(tmp_path, images, "slide01", rows=(0, SIDE))
+
+    with pytest.raises(CacheTilingMismatch, match="tile set changed: slide01"):
+        _extract(images, tmp_path)
+
+
+def test_reextract_records_a_sample_whose_tiles_are_gone_as_without_tiles(tmp_path, slides, encoded, capsys):
+    images = _cohort(tmp_path, slides, ["slide00", "slide01"])
+    _extract(images, tmp_path)
+    _retile(tmp_path, images, "slide01", rows=(0, 0))
+    with pytest.raises(CacheTilingMismatch, match="tile set changed: slide01"):
+        _extract(images, tmp_path)
+    encoded.clear()
+
+    source = _extract(images, tmp_path, on_identity_mismatch="reextract")
+
+    assert encoded == []
+    assert list(source.sample_ids) == ["slide00"]
+    assert list(source.empty_feature_samples) == ["slide01"]
+    capsys.readouterr()
+    assert list(_extract(images, tmp_path).empty_feature_samples) == ["slide01"]
+    assert "✓ feature cache hit" in capsys.readouterr().out

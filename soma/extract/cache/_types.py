@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 
 CACHE_METADATA_NAME = "cache_metadata.json"
@@ -129,6 +129,9 @@ class FeatureCacheResolution(BaseCacheResolution):
     # to the cache id. Content-addressed caches (supplied coordinates) key them by the
     # payload stem instead, so the records of several tile sets of one sample coexist.
     identity_key_by_id: dict[str, str] | None = None
+    # The current tiling record of each id soma tiled (``tiling_record``), written with its
+    # signature when its features are committed. None for an entry that records no tiling.
+    tiling_records: Mapping[str, dict[str, str]] | None = None
 
     def identity_key(self, cache_id: str) -> str:
         if self.identity_key_by_id is None:

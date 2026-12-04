@@ -37,6 +37,12 @@ from soma.extract.cache.geometry import (
     GEOMETRY_METADATA_KEY,
     validate_recorded_geometry,
 )
+from soma.extract.cache.tiling_record import (
+    TILING_RECORD_METADATA_KEY,
+    TilingCheck,
+    checked_metadata,
+    record_tilings,
+)
 from soma.extract.cache.io import (
     _CacheValidationProgress,
     _emit_cache_resolve_log,
@@ -324,6 +330,8 @@ def _comparable_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     comparable.pop("feature_dim", None)
     comparable.pop("empty_sample_ids", None)
     comparable.pop("sample_identity_signature_by_id", None)
+    # Per sample, like the signatures, and checked on its own terms (checked_metadata).
+    comparable.pop(TILING_RECORD_METADATA_KEY, None)
     # dtype is recorded for symmetry/provenance but excluded from the equality check: the
     # cache key already folds the dtype (guarded so fp32 keys stay byte-stable), so a dir's
     # dtype is fixed by its key. Excluding it lets older caches (whose metadata predates
@@ -630,8 +638,10 @@ def _resolve_cache(
     validate_payloads: bool = False,
     payload_stem_by_id: dict[str, str] | None = None,
     feature_identity: FeatureIdentityCheck | None = None,
+    tiling: TilingCheck | None = None,
 ) -> FeatureCacheResolution:
     cache_dir = _cache_dir(cache_root, cache_kind, key)
+    tiling_records = None if tiling is None else dict(tiling.records)
     features_dir = cache_dir / _features_subdir_for_kind(cache_kind)
     metadata_path = cache_dir / CACHE_METADATA_NAME
     identity_key_by_id: dict[str, str] | None = None
@@ -692,6 +702,17 @@ def _resolve_cache(
             initial_reason = stale_reason
 
     if metadata_path.is_file():
+        if tiling is not None:
+            existing = checked_metadata(
+                existing,
+                cache_dir=cache_dir,
+                cache_ids=cache_ids,
+                cache_stem_by_id=cache_stem_by_id,
+                identity_key=lambda cache_id: (
+                    cache_id if identity_key_by_id is None else identity_key_by_id[cache_id]
+                ),
+                check=tiling,
+            )
         validation, present, expected = _validate_feature_cache_contents(
             features_dir=features_dir,
             metadata=existing,
@@ -744,6 +765,7 @@ def _resolve_cache(
             validation=validation,
             payload_stem_by_id=payload_stem_by_id,
             identity_key_by_id=identity_key_by_id,
+            tiling_records=tiling_records,
         )
 
     if manifest_rows is not None:
@@ -773,6 +795,7 @@ def _resolve_cache(
         validation=CacheValidationResult(complete=False, reason=initial_reason),
         payload_stem_by_id=payload_stem_by_id,
         identity_key_by_id=identity_key_by_id,
+        tiling_records=tiling_records,
     )
 
 
@@ -792,6 +815,7 @@ def resolve_tile_cache(
     cache_kind: str = "tile",
     extraction_geometry: dict[str, Any] | None = None,
     feature_identity: FeatureIdentityCheck | None = None,
+    tiling: TilingCheck | None = None,
 ) -> FeatureCacheResolution:
     metadata = _build_tile_cache_metadata(
         tile_encoder_name=tile_encoder_name,
@@ -821,6 +845,7 @@ def resolve_tile_cache(
         complete_state=complete_state,
         validate_payloads=validate_payloads,
         feature_identity=feature_identity,
+        tiling=tiling,
     )
 
 
@@ -989,6 +1014,7 @@ def resolve_hierarchical_cache(
     validate_payloads: bool = False,
     extraction_geometry: dict[str, Any] | None = None,
     feature_identity: FeatureIdentityCheck | None = None,
+    tiling: TilingCheck | None = None,
 ) -> FeatureCacheResolution:
     metadata = _build_hierarchical_cache_metadata(
         tile_encoder_name=tile_encoder_name,
@@ -1017,6 +1043,7 @@ def resolve_hierarchical_cache(
         complete_state=complete_state,
         validate_payloads=validate_payloads,
         feature_identity=feature_identity,
+        tiling=tiling,
     )
 
 
@@ -1110,14 +1137,24 @@ def record_empty_sample_ids(
         str(cache_id): str(signature)
         for cache_id, signature in metadata.get("sample_identity_signature_by_id", {}).items()
     }
+    marked: list[str] = []
     for sample_id in empty_sample_ids:
         sample_id = str(sample_id)
         if sample_id in resolution.cache_stem_by_id:
             identity_key = resolution.identity_key(sample_id)
             empty_ids.add(identity_key)
             signature_map[identity_key] = str(resolution.cache_stem_by_id[sample_id])
+            marked.append(sample_id)
+            # Features under its name came from a tiling that had tiles: an earlier one.
+            payload = resolution.feature_path_for_id(sample_id)
+            if payload.is_file():
+                payload.unlink()
+                payload.with_name(f"{payload.stem}.meta.json").unlink(missing_ok=True)
+                (resolution.features_dir / PACKED_FILENAME).unlink(missing_ok=True)
     metadata["empty_sample_ids"] = sorted(empty_ids)
     metadata["sample_identity_signature_by_id"] = signature_map
+    # A sample without tiles has a tiling too: tiles found there later make it stale.
+    record_tilings(metadata, resolution, marked)
     _write_metadata(resolution.metadata_path, metadata)
     return _refresh_feature_cache_resolution(
         resolution,
@@ -1232,6 +1269,8 @@ def _commit_samples(
         metadata["feature_dim"] = int(feature_dim)
     # The first features of a cache complete its pending identity record.
     record_committed_identity(metadata, resolution, cache_ids)
+    committed = [str(cache_id) for cache_id in cache_ids if str(cache_id) in resolution.cache_stem_by_id]
+    record_tilings(metadata, resolution, committed)
     signature_map = {
         str(cache_id): str(signature)
         for cache_id, signature in metadata.get("sample_identity_signature_by_id", {}).items()

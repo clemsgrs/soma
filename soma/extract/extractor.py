@@ -27,6 +27,8 @@ import slide2vec.progress as slide2vec_progress
 from soma.extract.cache import (
     FeatureCacheResolution,
     FeatureIdentityCheck,
+    TilingCheck,
+    tiling_record,
     recorded_identity,
     pooled_extraction_geometry,
     build_tile_artifacts_from_cache_payload,
@@ -493,6 +495,7 @@ class _PooledFeatureExtractor:
             )
 
         prepared_tilings: list[object] = [loaded.tiling_result for loaded in loaded_tilings]
+        tiling = TilingCheck(records=self._tiling_records(loaded_tilings), on_mismatch=self._cache.on_identity_mismatch)
         backend_provenance = preprocessing_backend_provenance(
             requested_backend=resolved_preprocessing.tiling.backend,
             loaded_tilings=loaded_tilings,
@@ -549,6 +552,7 @@ class _PooledFeatureExtractor:
                             backend_provenance=backend_provenance,
                             resolved_output_variant=resolved_output_variant,
                             num_gpus=effective_num_gpus,
+                            tiling=tiling,
                         )
                     elif level == "tile":
                         store = self._extract_tile_cached(
@@ -562,6 +566,7 @@ class _PooledFeatureExtractor:
                             backend_provenance=backend_provenance,
                             resolved_output_variant=resolved_output_variant,
                             num_gpus=effective_num_gpus,
+                            tiling=tiling,
                         )
                     elif level == "patient":
                         store = self._extract_patient_cached(
@@ -965,6 +970,15 @@ class _PooledFeatureExtractor:
             read_tile_size_px_by_id=read_by_id or None,
         )
 
+    def _tiling_records(self, loaded_tilings: Sequence[LoadedTiling]) -> dict[str, dict[str, str]]:
+        """The tiling record of each sample soma tiled, from the tilings just loaded. A
+        sample with supplied coordinates records none: its artifact is in its identity."""
+        return {
+            str(loaded.slide.sample_id): tiling_record(loaded.tiling_result, reader=str(loaded.backend))
+            for loaded in loaded_tilings
+            if self._images[str(loaded.slide.sample_id)].coordinates_path is None
+        }
+
     def _feature_identity_check(
         self,
         *,
@@ -1017,6 +1031,7 @@ class _PooledFeatureExtractor:
         backend_provenance: dict[str, object],
         resolved_output_variant: str,
         num_gpus: int | None,
+        tiling: TilingCheck,
     ) -> CachedSetSource:
         feature_identity = self._feature_identity_check(
             encoder_name=self._encoder.name,
@@ -1038,6 +1053,7 @@ class _PooledFeatureExtractor:
                 loaded_tilings=loaded_tilings,
             ),
             feature_identity=feature_identity,
+            tiling=tiling,
         )
         self._write_cache_marker(feature_dir, cache_resolution=cache_resolution)
         if cache_resolution.complete:
@@ -1074,6 +1090,7 @@ class _PooledFeatureExtractor:
                 loaded_tilings=loaded_tilings,
             ),
             feature_identity=feature_identity,
+            tiling=tiling,
         )
         self._write_cached_process_list(feature_dir, cache_resolution=refreshed)
         self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=refreshed)
@@ -1092,6 +1109,7 @@ class _PooledFeatureExtractor:
         backend_provenance: dict[str, object],
         resolved_output_variant: str,
         num_gpus: int | None,
+        tiling: TilingCheck,
     ) -> CachedSetSource:
         feature_identity = self._feature_identity_check(
             encoder_name=self._encoder.name,
@@ -1113,6 +1131,7 @@ class _PooledFeatureExtractor:
                 loaded_tilings=loaded_tilings,
             ),
             feature_identity=feature_identity,
+            tiling=tiling,
         )
         self._write_cache_marker(feature_dir, cache_resolution=cache_resolution)
         if cache_resolution.complete:
@@ -1153,6 +1172,7 @@ class _PooledFeatureExtractor:
                 loaded_tilings=loaded_tilings,
             ),
             feature_identity=feature_identity,
+            tiling=tiling,
         )
         self._write_cached_process_list(feature_dir, cache_resolution=refreshed)
         self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=refreshed)
