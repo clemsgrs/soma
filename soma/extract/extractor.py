@@ -56,6 +56,7 @@ from soma.extract.cache.tiling_record import (
     SampleTiling,
     TilingAdoption,
     adopt_tiling_records,
+    patient_ids,
     patient_tilings,
 )
 from soma.extract.preprocessing import is_annotation_sampling
@@ -352,14 +353,19 @@ class _PooledFeatureExtractor:
             )
             for loaded in loaded_tilings
         }
+        # The tile entry comes first; a slide or patient built from its refused samples is refused.
+        refused: Sequence[str] = ()
         for resolution in resolutions:
+            patient = resolution.cache_kind == "patient"
             adopted = adopt_tiling_records(
                 resolution,
-                patient_tilings(self._images, tilings) if resolution.cache_kind == "patient" else tilings,
+                patient_tilings(self._images, tilings) if patient else tilings,
                 include_retiled=self._adoption.include_retiled,
+                tiles_refused=patient_ids(self._images, refused) if patient else refused,
             )
             if adopted is not None:
                 self._adoption.entries.append(adopted)
+                refused = adopted.refused
 
     def _resolved_preprocessing(self) -> PreprocessingConfig:
         encoder_info = encoder_registry.info(self._encoder.name)

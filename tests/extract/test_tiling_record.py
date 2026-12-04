@@ -463,6 +463,32 @@ def test_adopt_tilings_refuses_a_changed_tile_count_and_lists_samples_tiled_sinc
     assert sum(encoded) == len(_tile_origins(tmp_path)["slide01"][0])
 
 
+@pytest.mark.parametrize("encoder", ["fake-slide", FAKE_PATIENT_ENCODER])
+def test_adopt_tilings_refuses_a_slide_or_patient_built_from_refused_tile_features(tmp_path, slides, encoder):
+    """slide01's tiling now has fewer tiles than its tile features, so its tile sample is
+    refused. The slide or patient embedding built from them is refused too, although its
+    sidecar records no tile count: stamped, it would stay a hit when ``reextract``
+    extracts the tile features again."""
+    images = _cohort(tmp_path, slides)
+    _extract(images, tmp_path, encoder=encoder)
+    _as_written_before_tiling_records(tmp_path)
+    _retile(tmp_path, images, "slide01", rows=(0, SIDE // 2))
+    with pytest.raises(CacheTilingMismatch):
+        _extract(images, tmp_path, encoder=encoder)  # tiles the slides again, then refuses the entry
+    kind = "slide" if encoder == "fake-slide" else "patient"
+    ids = list(images.sample_ids) if kind == "slide" else sorted(slides["patient_id"].unique())
+    refused_id = "slide01" if kind == "slide" else _patient_of(slides, "slide01")
+
+    adopted = _adopt(images, tmp_path, encoder=encoder, include_retiled=True)
+
+    assert adopted["tile"].refused == ("slide01",)
+    entry = adopted[kind]
+    stamped = tuple(cache_id for cache_id in ids if cache_id != refused_id)
+    assert (entry.stamped, entry.listed, entry.refused) == (stamped, (), (refused_id,))
+    records = json.loads((entry.cache_dir / CACHE_METADATA_NAME).read_text())[TILING_RECORD_METADATA_KEY]
+    assert sorted(records) == sorted(stamped)
+
+
 def test_adopt_tilings_refuses_a_tiling_cache_that_is_not_a_complete_hit(tmp_path, slides, encoded):
     images = _cohort(tmp_path, slides, ["slide00", "slide01"])
     _extract(images, tmp_path)

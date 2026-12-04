@@ -28,7 +28,7 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 import numpy as np
 
@@ -80,8 +80,8 @@ class TilingAdoption:
     Only samples with a signature and no tiling record are looked at. ``stamped`` now
     record their current tiling. ``listed`` passed the tile-count check, but their tiling
     is newer than their features: they are stamped only with ``include_retiled``.
-    ``refused`` have features computed from another number of tiles: they are never
-    stamped.
+    ``refused`` have features computed from another number of tiles, or, in a slide or
+    patient entry, built from tile features that were refused: they are never stamped.
     """
 
     kind: str
@@ -144,6 +144,11 @@ def patient_tilings(images: Any, tilings: Mapping[str, SampleTiling]) -> dict[st
     }
 
 
+def patient_ids(images: Any, sample_ids: Collection[str]) -> set[str]:
+    """The patients of ``sample_ids``."""
+    return set(_by_patient(images, {sample_id: sample_id for sample_id in sample_ids}))
+
+
 def _by_patient(images: Any, by_sample: Mapping[str, Any]) -> dict[str, list[Any]]:
     """The values of ``by_sample`` grouped by the patient of their sample."""
     grouped: dict[str, list[Any]] = {}
@@ -159,15 +164,18 @@ def adopt_tiling_records(
     tilings: Mapping[str, SampleTiling],
     *,
     include_retiled: bool = False,
+    tiles_refused: Collection[str] = (),
 ) -> TilingAdoption | None:
     """Stamp the current tiling record on the samples of an entry that have a signature
     and no record, where their features can be tied to it; None for an absent entry.
 
     A sample is stamped when (1) where its sidecar records a tile count (a sample
     recorded without tiles counts 0), the count equals its tiling's, and (2) its tiling's
-    artifacts are not newer than its features. A sample failing (1) is refused; one
-    failing (2) only is listed, and stamped with ``include_retiled``. An existing record
-    is never changed. Every stamp is written in one metadata update.
+    artifacts are not newer than its features. A sample failing (1) is refused, and so is
+    a slide or patient of ``tiles_refused``: its embedding was built from tile features
+    the tile entry refused. A sample failing (2) only is listed, and stamped with
+    ``include_retiled``. An existing record is never changed. Every stamp is written in
+    one metadata update.
     """
     if resolution.tiling_records is None or not resolution.metadata_path.is_file():
         return None
@@ -196,7 +204,7 @@ def adopt_tiling_records(
             same_count = _recorded_tile_count(payload, count_field) in (None, tiling.num_tiles)
             artifact_times = [path.stat().st_mtime_ns for path in tiling.artifacts if path.is_file()]
             retiled = max(artifact_times, default=0) > payload.stat().st_mtime_ns
-        if not same_count:
+        if not same_count or cache_id in tiles_refused:
             refused.append(cache_id)
         elif retiled and not include_retiled:
             listed.append(cache_id)
