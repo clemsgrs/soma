@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Collection, Iterator, Sequence
 
@@ -27,6 +28,8 @@ import slide2vec.progress as slide2vec_progress
 from soma.extract.cache import (
     FeatureCacheResolution,
     FeatureIdentityCheck,
+    TilingCheck,
+    tiling_record,
     recorded_identity,
     pooled_extraction_geometry,
     build_tile_artifacts_from_cache_payload,
@@ -49,6 +52,13 @@ from soma.extract.cache import (
 )
 from soma.extract import progress
 from soma.extract.cache.options import CacheOptions
+from soma.extract.cache.tiling_record import (
+    SampleTiling,
+    TilingAdoption,
+    adopt_tiling_records,
+    patient_ids,
+    patient_tilings,
+)
 from soma.extract.preprocessing import is_annotation_sampling
 from soma.models.encoders import EncoderLeaf
 from soma.data import ensure_filename_safe_id
@@ -279,6 +289,14 @@ def _report_checked(
     return embedded == pending
 
 
+@dataclass
+class _Adoption:
+    """The state of an adopt_tilings run: its option, and what it did to each entry."""
+
+    include_retiled: bool
+    entries: list[TilingAdoption] = field(default_factory=list)
+
+
 class _PooledFeatureExtractor:
     """Preprocesses slides and extracts features for every slide of an image manifest."""
 
@@ -298,6 +316,59 @@ class _PooledFeatureExtractor:
         self._execution = execution if execution is not None else ExecutionOptions()
         self._cache = cache
         self._output_root = Path(output_root).resolve()
+        # Set by adopt_tilings only: the run stamps tiling records instead of extracting.
+        self._adoption: _Adoption | None = None
+
+    def adopt_tilings(self, *, include_retiled: bool = False) -> tuple[TilingAdoption, ...]:
+        """Run the extraction in a stamp-only mode: on the samples of its feature entries
+        that have a signature and no tiling record, stamp the current tiling where their
+        features match it (:func:`~soma.extract.cache.tiling_record.adopt_tiling_records`).
+
+        It never tiles and never encodes: a tiling cache that is not a complete hit is
+        refused. It returns what it did to each feature entry that exists.
+        """
+        if not self._cache.enabled:
+            raise ValueError("Adopting tilings stamps feature cache entries, but the feature cache is off.")
+        self._adoption = _Adoption(include_retiled=bool(include_retiled))
+        try:
+            self.run(feature_dir="features")
+            return tuple(self._adoption.entries)
+        finally:
+            self._adoption = None
+
+    def _adopt(self, loaded_tilings: Sequence[LoadedTiling], *resolutions: FeatureCacheResolution) -> None:
+        """Stamp the current tiling on the entries of ``resolutions`` (adopt_tilings)."""
+        assert self._adoption is not None
+        tilings = {
+            str(loaded.slide.sample_id): SampleTiling(
+                num_tiles=tiling_num_tiles(loaded.tiling_result),
+                artifacts=tuple(
+                    Path(path)
+                    for path in (
+                        getattr(loaded.tiling_result, "coordinates_npz_path", None),
+                        getattr(loaded.tiling_result, "coordinates_meta_path", None),
+                    )
+                    if path is not None
+                ),
+            )
+            for loaded in loaded_tilings
+        }
+        # The tile entry comes first; a slide or patient built from its refused or stale
+        # samples is refused, and one built from its listed samples is listed.
+        refused: Sequence[str] = ()
+        listed: Sequence[str] = ()
+        for resolution in resolutions:
+            patient = resolution.cache_kind == "patient"
+            adopted = adopt_tiling_records(
+                resolution,
+                patient_tilings(self._images, tilings) if patient else tilings,
+                include_retiled=self._adoption.include_retiled,
+                tiles_refused=patient_ids(self._images, refused) if patient else refused,
+                tiles_listed=patient_ids(self._images, listed) if patient else listed,
+            )
+            if adopted is not None:
+                self._adoption.entries.append(adopted)
+                refused, listed = adopted.refused + adopted.stale, adopted.listed
 
     def _resolved_preprocessing(self) -> PreprocessingConfig:
         encoder_info = encoder_registry.info(self._encoder.name)
@@ -406,6 +477,12 @@ class _PooledFeatureExtractor:
         if cache_resolution.complete:
             write_tiling_cache_stub(tiling_dir, cache_resolution=cache_resolution)
             return
+        if self._adoption is not None:
+            raise ValueError(
+                f"The tiling cache at {cache_resolution.cache_dir} is not a complete hit "
+                f"({cache_resolution.reason}), and adopting tilings never tiles: run the "
+                "extraction instead."
+            )
 
         preprocessing = cfg
         execution = execution_options(
@@ -450,7 +527,7 @@ class _PooledFeatureExtractor:
         *,
         tiling_dir: str | Path | None = None,
         num_gpus: int | None = None,
-    ) -> CachedSetSource:
+    ) -> CachedSetSource | None:
         """Extract features using slide2vec and adapt outputs for soma.
 
         When ``feature_dir`` is omitted, it defaults to
@@ -493,6 +570,11 @@ class _PooledFeatureExtractor:
             )
 
         prepared_tilings: list[object] = [loaded.tiling_result for loaded in loaded_tilings]
+        tiling = TilingCheck(
+            records=self._tiling_records(loaded_tilings),
+            on_mismatch=self._cache.on_identity_mismatch,
+            adopting=self._adoption is not None,
+        )
         backend_provenance = preprocessing_backend_provenance(
             requested_backend=resolved_preprocessing.tiling.backend,
             loaded_tilings=loaded_tilings,
@@ -549,6 +631,7 @@ class _PooledFeatureExtractor:
                             backend_provenance=backend_provenance,
                             resolved_output_variant=resolved_output_variant,
                             num_gpus=effective_num_gpus,
+                            tiling=tiling,
                         )
                     elif level == "tile":
                         store = self._extract_tile_cached(
@@ -562,6 +645,7 @@ class _PooledFeatureExtractor:
                             backend_provenance=backend_provenance,
                             resolved_output_variant=resolved_output_variant,
                             num_gpus=effective_num_gpus,
+                            tiling=tiling,
                         )
                     elif level == "patient":
                         store = self._extract_patient_cached(
@@ -578,6 +662,7 @@ class _PooledFeatureExtractor:
                             resolved_output_variant=resolved_output_variant,
                             runtime_output_variant=runtime_output_variant,
                             num_gpus=effective_num_gpus,
+                            tiling=tiling,
                         )
                     else:
                         store = self._extract_slide_cached(
@@ -594,7 +679,10 @@ class _PooledFeatureExtractor:
                             resolved_output_variant=resolved_output_variant,
                             runtime_output_variant=runtime_output_variant,
                             num_gpus=effective_num_gpus,
+                            tiling=tiling,
                         )
+                if store is None:  # adopt_tilings: the entries are stamped, nothing is extracted
+                    return None
 
                 if level != "patient":
                     self._write_feature_manifest(
@@ -965,6 +1053,15 @@ class _PooledFeatureExtractor:
             read_tile_size_px_by_id=read_by_id or None,
         )
 
+    def _tiling_records(self, loaded_tilings: Sequence[LoadedTiling]) -> dict[str, dict[str, str]]:
+        """The tiling record of each sample soma tiled, from the tilings just loaded. A
+        sample with supplied coordinates records none: its artifact is in its identity."""
+        return {
+            str(loaded.slide.sample_id): tiling_record(loaded.tiling_result, reader=str(loaded.backend))
+            for loaded in loaded_tilings
+            if self._images[str(loaded.slide.sample_id)].coordinates_path is None
+        }
+
     def _feature_identity_check(
         self,
         *,
@@ -1017,7 +1114,8 @@ class _PooledFeatureExtractor:
         backend_provenance: dict[str, object],
         resolved_output_variant: str,
         num_gpus: int | None,
-    ) -> CachedSetSource:
+        tiling: TilingCheck,
+    ) -> CachedSetSource | None:
         feature_identity = self._feature_identity_check(
             encoder_name=self._encoder.name,
             output_variant=resolved_output_variant,
@@ -1038,7 +1136,11 @@ class _PooledFeatureExtractor:
                 loaded_tilings=loaded_tilings,
             ),
             feature_identity=feature_identity,
+            tiling=tiling,
         )
+        if self._adoption is not None:
+            self._adopt(loaded_tilings, cache_resolution)
+            return None
         self._write_cache_marker(feature_dir, cache_resolution=cache_resolution)
         if cache_resolution.complete:
             _report_checked(loaded_tilings, pending=())
@@ -1074,6 +1176,7 @@ class _PooledFeatureExtractor:
                 loaded_tilings=loaded_tilings,
             ),
             feature_identity=feature_identity,
+            tiling=tiling,
         )
         self._write_cached_process_list(feature_dir, cache_resolution=refreshed)
         self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=refreshed)
@@ -1092,7 +1195,8 @@ class _PooledFeatureExtractor:
         backend_provenance: dict[str, object],
         resolved_output_variant: str,
         num_gpus: int | None,
-    ) -> CachedSetSource:
+        tiling: TilingCheck,
+    ) -> CachedSetSource | None:
         feature_identity = self._feature_identity_check(
             encoder_name=self._encoder.name,
             output_variant=resolved_output_variant,
@@ -1113,7 +1217,11 @@ class _PooledFeatureExtractor:
                 loaded_tilings=loaded_tilings,
             ),
             feature_identity=feature_identity,
+            tiling=tiling,
         )
+        if self._adoption is not None:
+            self._adopt(loaded_tilings, cache_resolution)
+            return None
         self._write_cache_marker(feature_dir, cache_resolution=cache_resolution)
         if cache_resolution.complete:
             _report_checked(loaded_tilings, pending=())
@@ -1153,6 +1261,7 @@ class _PooledFeatureExtractor:
                 loaded_tilings=loaded_tilings,
             ),
             feature_identity=feature_identity,
+            tiling=tiling,
         )
         self._write_cached_process_list(feature_dir, cache_resolution=refreshed)
         self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=refreshed)
@@ -1174,7 +1283,8 @@ class _PooledFeatureExtractor:
         resolved_output_variant: str,
         runtime_output_variant: str | None,
         num_gpus: int | None,
-    ) -> CachedSetSource:
+        tiling: TilingCheck,
+    ) -> CachedSetSource | None:
         tile_encoder_name = str(encoder_info["tile_encoder"])
         tile_dependency_output = resolve_tile_dependency_output(
             self._encoder.name,
@@ -1202,6 +1312,7 @@ class _PooledFeatureExtractor:
             backend_provenance=backend_provenance,
             validate_payloads=self._cache.validate_payloads,
             feature_identity=tile_identity,
+            tiling=tiling,
         )
         slide_cache = resolve_slide_cache(
             cache_root=cache_root,
@@ -1217,7 +1328,11 @@ class _PooledFeatureExtractor:
             backend_provenance=backend_provenance,
             validate_payloads=self._cache.validate_payloads,
             feature_identity=slide_identity,
+            tiling=tiling,
         )
+        if self._adoption is not None:
+            self._adopt(loaded_tilings, tile_cache, slide_cache)
+            return None
         self._write_cache_marker(feature_dir, cache_resolution=slide_cache)
         if tile_cache.complete and slide_cache.complete:
             _report_checked(loaded_tilings, pending=())
@@ -1266,6 +1381,7 @@ class _PooledFeatureExtractor:
                 complete_state="populated",
                 validate_payloads=self._cache.validate_payloads,
                 feature_identity=tile_identity,
+                tiling=tiling,
             )
 
         self._populate_slide_cache(
@@ -1292,6 +1408,7 @@ class _PooledFeatureExtractor:
             complete_state="populated",
             validate_payloads=self._cache.validate_payloads,
             feature_identity=slide_identity,
+            tiling=tiling,
         )
         self._write_cached_process_list(feature_dir, cache_resolution=refreshed)
         self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=refreshed)
@@ -1313,7 +1430,8 @@ class _PooledFeatureExtractor:
         resolved_output_variant: str,
         runtime_output_variant: str | None,
         num_gpus: int | None,
-    ) -> CachedSetSource:
+        tiling: TilingCheck,
+    ) -> CachedSetSource | None:
         tile_encoder_name = str(encoder_info["tile_encoder"])
         tile_dependency_output = resolve_tile_dependency_output(
             self._encoder.name,
@@ -1341,6 +1459,7 @@ class _PooledFeatureExtractor:
             backend_provenance=backend_provenance,
             validate_payloads=self._cache.validate_payloads,
             feature_identity=tile_identity,
+            tiling=tiling,
         )
         patient_cache = resolve_patient_cache(
             cache_root=cache_root,
@@ -1356,7 +1475,11 @@ class _PooledFeatureExtractor:
             backend_provenance=backend_provenance,
             validate_payloads=self._cache.validate_payloads,
             feature_identity=patient_identity,
+            tiling=tiling,
         )
+        if self._adoption is not None:
+            self._adopt(loaded_tilings, tile_cache, patient_cache)
+            return None
         self._write_cache_marker(feature_dir, cache_resolution=patient_cache)
         if tile_cache.complete and patient_cache.complete:
             _report_checked(loaded_tilings, pending=())
@@ -1402,6 +1525,7 @@ class _PooledFeatureExtractor:
             complete_state="populated",
             validate_payloads=self._cache.validate_payloads,
             feature_identity=tile_identity,
+            tiling=tiling,
         )
         self._populate_patient_cache(
             patient_cache=patient_cache,
@@ -1427,6 +1551,7 @@ class _PooledFeatureExtractor:
             complete_state="populated",
             validate_payloads=self._cache.validate_payloads,
             feature_identity=patient_identity,
+            tiling=tiling,
         )
         self._write_cached_process_list(feature_dir, cache_resolution=refreshed)
         self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=refreshed)
@@ -1856,7 +1981,7 @@ class _PooledFeatureExtractor:
         *,
         skip_existing: bool = True,
         num_gpus: int | None = None,
-    ) -> CachedSetSource:
+    ) -> CachedSetSource | None:
         feature_subpath = self._feature_subpath(feature_dir)
         resolved_feature_dir = _resolve_output_subpath(
             self._output_root,

@@ -348,6 +348,7 @@ def resolve_tiling_cache(
             artifacts_dir=artifacts_dir,
             cache_ids=cache_ids,
             cache_stem_by_id=cache_stem_by_id,
+            reason=validation.reason,
         )
 
     _write_manifest(manifest_path, dataset_manifest_rows(images))
@@ -371,6 +372,7 @@ def resolve_tiling_cache(
         artifacts_dir=artifacts_dir,
         cache_ids=cache_ids,
         cache_stem_by_id=cache_stem_by_id,
+        reason="initializing",
     )
 
 

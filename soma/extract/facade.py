@@ -23,6 +23,7 @@ from slide2vec import DenseOptions, ExecutionOptions, PreprocessingConfig
 from soma._internal.logging import ensure_default_logging
 from soma.extract import progress
 from soma.extract.cache.options import CacheOptions
+from soma.extract.cache.tiling_record import TilingAdoption
 from soma.extract.preprocessing import held_extraction, is_annotation_sampling
 from soma.models.encoders import EncoderLeaf
 from soma.data import AnnotationManifest, ImageManifest, require_coverage
@@ -31,7 +32,7 @@ from soma.extract.rois import RoiSet
 from soma.extract.contracts import ExtractionArtifacts, FeatureProvenance
 from soma.extract.preprocessing.resolution import images_to_tile, reconcile_dense_tiling
 
-__all__ = ["extract"]
+__all__ = ["adopt_tilings", "extract"]
 
 Unit = Literal["slide", "tile"]
 
@@ -118,6 +119,65 @@ def extract(
         output_dir=output_dir,
         on_progress=on_progress,
     ).run()
+
+
+def adopt_tilings(
+    images: ImageManifest,
+    *,
+    encoder: EncoderLeaf | str,
+    cache: CacheOptions,
+    annotations: AnnotationManifest | None = None,
+    unit: Unit = "slide",
+    rois: RoiSet | None = None,
+    execution: ExecutionOptions | None = None,
+    extraction: PreprocessingConfig | None = None,
+    dense: DenseOptions | None = None,
+    spacing_policy: str = "strict",
+    output_dir: str | Path,
+    include_retiled: bool = False,
+) -> tuple[TilingAdoption, ...]:
+    """Tie the feature entries of an extraction, written before entries recorded their
+    tiling, to the current tiling of their samples.
+
+    It takes the arguments of :func:`extract` (without ``on_progress``) and runs the same
+    extraction in a stamp-only mode: it never tiles and never encodes. It refuses when
+    the tiling cache is not a complete hit, and when the extraction is not set-shaped
+    over whole slides.
+
+    It looks only at samples that have a signature and no tiling record, and never
+    changes an existing record. Such a sample is stamped with the record of its current
+    tiling when both checks pass:
+
+    1. where the feature sidecar records a tile count, the count equals the tiling's;
+    2. the tiling artifact is not newer than the feature payload.
+
+    A sample that fails check 1 is never stamped. Neither is a sample whose tile or
+    hierarchical sidecar names another slide reader than its tiling's. A sample that
+    fails only check 2 is listed, and stamped only with ``include_retiled``: use it when
+    the tiling was made again with the same tiles, for example after a cohort grew.
+
+    The reader is checked only where a tile or hierarchical sidecar names it. Slide and
+    patient sidecars name none: a slide or patient is checked through the tile entry it
+    was built from. A sidecar that names no reader, or ``auto``, cannot be checked.
+
+    Returns:
+        One :class:`~soma.extract.TilingAdoption` per feature entry of the extraction
+        that exists: the samples it stamped, listed and refused, and the samples that
+        already record another tiling.
+    """
+    return _Extraction(
+        images,
+        encoder=encoder,
+        cache=cache,
+        annotations=annotations,
+        unit=unit,
+        rois=rois,
+        execution=execution,
+        extraction=extraction,
+        dense=dense,
+        spacing_policy=spacing_policy,
+        output_dir=output_dir,
+    ).adopt_tilings(include_retiled=include_retiled)
 
 
 def _refuse_uncached_patient_encoder(encoder_name: str) -> None:
@@ -257,6 +317,25 @@ class _Extraction:
             output_dir=self._output_root / "features",
         ):
             return self._engine()
+
+    def adopt_tilings(self, *, include_retiled: bool) -> tuple[TilingAdoption, ...]:
+        """:func:`adopt_tilings` over this extraction: the pooled one only."""
+        from soma.extract.extractor import _PooledFeatureExtractor
+
+        if self._engine != self._extract_pooled:
+            raise ValueError(
+                "Only set-shaped extractions over whole slides record their tiling in their "
+                "feature entries: there is nothing to adopt for pre-cropped images or grids."
+            )
+        self._output_root.mkdir(parents=True, exist_ok=True)
+        return _PooledFeatureExtractor(
+            self._images,
+            self._encoder,
+            self._preprocessing,
+            output_root=self._output_root,
+            execution=self._execution,
+            cache=self._cache,
+        ).adopt_tilings(include_retiled=include_retiled)
 
     def _dense_preprocessing(self) -> PreprocessingConfig:
         """The extraction with its tiling reconciled with ``dense`` (ROIs are sampled at the

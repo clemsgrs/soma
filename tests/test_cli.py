@@ -1219,6 +1219,32 @@ def test_predict_refuses_a_config_that_reads_tile_or_coordinate_archives(tmp_pat
     assert not (tmp_path / "out").exists()
 
 
+# --- adopt-tilings ---
+
+
+def test_adopt_tilings_prints_the_samples_that_already_record_another_tiling(tmp_path: Path, capsys):
+    """An entry whose samples all record another tiling stamps, lists and refuses
+    nothing, yet the next run refuses it: the command names those samples."""
+    from soma.cli import main
+    from soma.extract import TilingAdoption
+
+    entry = TilingAdoption(
+        kind="tile", cache_dir=tmp_path / "tile", stamped=(), listed=(), refused=(), stale=("slide00", "slide01")
+    )
+    with (
+        patch("soma.cli.Pipeline"),
+        patch("soma.pipeline.build.extraction_options", return_value={}),
+        patch("soma.extract.adopt_tilings", return_value=(entry,)),
+    ):
+        main(["adopt-tilings", str(_make_valid_config(tmp_path))])
+
+    assert capsys.readouterr().out.splitlines() == [
+        f"tile entry {tmp_path / 'tile'}: 0 stamped, 0 listed, 0 refused",
+        "  stale (they record another tiling than the current one; a run refuses them, "
+        "cache.on_identity_mismatch: reextract extracts them again): slide00, slide01",
+    ]
+
+
 # --- Help / no-args ---
 
 

@@ -272,6 +272,97 @@ Some changes stay undetected:
 After such a change, delete the affected cache directories, or select a fresh
 ``features.cache.root_dir``.
 
+.. _tiling-record:
+
+Tiling record
+-------------
+
+A feature cache key covers the extraction settings. It does not say which tiles
+the features were computed from. The tiling cache can tile a slide again under the
+same key, for example when ``tiling.backend: auto`` or ``mask_backend: auto`` now
+resolves to another reader. The old features would then be paired with other tiles.
+
+So a feature entry records, for each sample, the tiling its features came from. The
+record is in ``cache_metadata.json``, under ``tiling_record_by_id``:
+
+- ``tiles``: a digest of the tile coordinates, in order, and of the read geometry
+  (read level, read tile size, read spacing and level-0 tile size);
+- ``reader``: the slide reader the tiling resolved to.
+
+Tile, hierarchical, slide and patient entries hold the record. A slide entry and the
+tile entry it is aggregated from both hold it. A patient's record combines the
+records of its slides. A sample without tiles has a record too.
+
+The mask reader is not in the record. It matters only through the tiles it
+selects, and the digest covers them. A sample with a ``coordinates_path`` has no
+record: its tiling artifact is already part of its identity.
+
+A sample is stale when its record differs from its current tiling, or when it has
+features and no record. Stale samples follow ``features.cache.on_identity_mismatch``:
+
+- ``error`` (the default): the run stops with ``CacheTilingMismatch`` before any
+  sample is reused. The message gives the number of stale samples and names some of
+  them. For each group, it says what changed: the tile set, the slide reader
+  (old → new), or no record.
+- ``reextract``: soma extracts only the stale samples again and logs a warning with
+  their number. The other samples of the entry are reused.
+
+Two environments that share a cache can resolve ``tiling.backend: auto`` to
+different readers. Each one would then refuse, or extract again, the features of the
+other. Set an explicit ``tiling.backend`` in each config: the reader is then part of
+the cache key, so each environment has its own entries.
+
+Adopt an existing cache
+~~~~~~~~~~~~~~~~~~~~~~~
+
+An entry written by an earlier version of soma has no tiling record, so a run
+refuses it. ``soma adopt-tilings`` stamps the record of the current tiling on the
+samples it can check. It never tiles and never encodes::
+
+    soma adopt-tilings config.yaml
+
+It reads a run config as ``soma run`` does, and adopts the entries of its
+extraction. From Python, call :func:`soma.extract.adopt_tilings` with the arguments
+of :func:`soma.extract.extract`.
+
+The tiling cache must be a complete hit, so run the command before anything tiles
+the slides again. It looks only at samples that have features and no record. It
+never changes an existing record. A sample is stamped when two checks pass:
+
+1. Where the feature sidecar records a tile count (tile and hierarchical entries),
+   the count equals the number of tiles of the current tiling.
+2. The tiling artifacts are not newer than the feature payload.
+
+A sample that fails check 1 is refused: its features came from another tile set. A
+sample whose sidecar names another slide reader than its current tiling is refused
+too (see below). A slide or patient is refused when a slide it was built from is
+refused in the tile entry. It is also refused when the tile entry already records
+another tiling for one of its slides, for example when the slide was tiled again
+after its tile features were extracted or stamped. A sample that has features while
+its current tiling has no tiles is refused as well (a patient, when none of its
+slides has tiles): features are computed from at least one tile. A sample that fails
+only check 2 is listed: its slide was tiled again after its features were extracted.
+A slide or patient is listed too when a slide it was built from is listed in the tile
+entry. Add ``--include-retiled`` (``include_retiled=True``) to stamp the listed
+samples too. Use it only when you know that the new tiling holds the same tiles as
+the old one. For example, adding slides to a cohort tiles every slide again and
+rewrites every artifact, with the same tiles for the slides already there.
+
+The command prints, for each entry, how many samples it stamped, listed and refused.
+It also names the stale samples: they already record another tiling than the current
+one, so the command leaves them as they are. A run still refuses the samples that
+were not stamped, and the stale ones: ``on_identity_mismatch: reextract`` extracts
+them again.
+
+The reader is checked where a tile or hierarchical sidecar names it, under
+``backend``: the sample is refused when the sidecar names another reader than the
+current tiling, also with ``--include-retiled``. Slide and patient sidecars name no
+reader, so a slide or patient is checked only through the tile entry it was built
+from. Where no sidecar names a reader, or it names ``auto``, the reader cannot be
+checked. Such a sample is assumed to have been read by its current reader. If the
+reader may have changed since the features were extracted, extract the cache again
+instead.
+
 Dense cache key
 ---------------
 

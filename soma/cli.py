@@ -1523,6 +1523,89 @@ def _build_predict_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _cmd_adopt_tilings(args: argparse.Namespace) -> int:
+    import tempfile
+
+    from soma.extract import adopt_tilings
+    from soma.pipeline.build import extraction_options
+
+    config = _load_config(Path(args.config))
+    try:
+        pipeline = Pipeline(config)
+        if pipeline.plan.features.encoder is None:
+            raise ValueError("features.encoder is required: adopt-tilings adopts the entries of an extraction.")
+        with tempfile.TemporaryDirectory(prefix="soma-adopt-tilings-") as scratch:
+            adopted = adopt_tilings(
+                pipeline.image_manifest,
+                annotations=pipeline.annotation_manifest,
+                **extraction_options(pipeline.plan, run_dir=Path(scratch)),
+                include_retiled=args.include_retiled,
+            )
+    except ValueError as error:
+        print(f"Error: {_error_text(error)}", file=sys.stderr)
+        return 2
+    if not adopted:
+        print("No feature entry of this extraction exists: there is nothing to adopt.")
+    for entry in adopted:
+        print(
+            f"{entry.kind} entry {entry.cache_dir}: {len(entry.stamped)} stamped, "
+            f"{len(entry.listed)} listed, {len(entry.refused)} refused"
+        )
+        if entry.listed:
+            print(
+                "  listed (tiled again after their features were extracted; --include-retiled "
+                f"stamps them): {_some(entry.listed)}"
+            )
+        if entry.refused:
+            print(
+                "  refused (their features, or the tile features they were built from, do not "
+                f"match the current tiling): {_some(entry.refused)}"
+            )
+        if entry.stale:
+            print(
+                "  stale (they record another tiling than the current one; a run refuses them, "
+                "cache.on_identity_mismatch: reextract extracts them again): "
+                f"{_some(entry.stale)}"
+            )
+    return 0
+
+
+def _some(ids: Sequence[str], shown: int = 10) -> str:
+    """The first ``shown`` of ``ids``, and how many more there are."""
+    named = ", ".join(ids[:shown])
+    return named if len(ids) <= shown else f"{named} and {len(ids) - shown} more"
+
+
+def _build_adopt_tilings_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="soma adopt-tilings",
+        description=(
+            "Tie the feature cache entries of a run config's extraction, written before "
+            "entries recorded their tiling, to the current tiling of their samples. It never "
+            "tiles and never encodes: the tiling cache must be a complete hit. A sample with "
+            "features and no tiling record is stamped when its features have as many tiles as "
+            "its tiling (where the entry records a tile count) and its tiling is not newer "
+            "than its features. A sample with another tile count is refused, and so is a "
+            "sample whose tile or hierarchical sidecar names another slide reader than its "
+            "tiling. A sample tiled again after its features were extracted is listed, and "
+            "stamped only with --include-retiled. An existing record is never changed. The "
+            "reader is checked only where a tile or hierarchical sidecar names it: slide "
+            "and patient sidecars name none."
+        ),
+    )
+    parser.add_argument("config", help="Run YAML: the extraction is resolved as soma run resolves it.")
+    parser.add_argument(
+        "--include-retiled",
+        action="store_true",
+        help=(
+            "Also stamp the samples tiled again after their features were extracted, when "
+            "the new tiling is known to hold the same tiles (for example after a cohort grew)."
+        ),
+    )
+    parser.set_defaults(func=_cmd_adopt_tilings)
+    return parser
+
+
 def _cmd_compact_index(args: argparse.Namespace) -> int:
     from soma.pipeline.layout import compact_run_index
 
@@ -1562,6 +1645,7 @@ def _print_top_level_help() -> None:
         "       soma evaluate PREDICTIONS --cohort CSV [--splits CSV --split NAME --fold N] [--metrics M ...] [--subgroups COL ...] [--out JSON] [--backend NAME] [--mask-backend NAME] [--threshold T]\n"
         "       soma predict CONFIG\n"
         "       soma compact-index OUTPUT_ROOT\n"
+        "       soma adopt-tilings CONFIG [--include-retiled]\n"
         "\n"
         "commands:\n"
         "  run          run an experiment from a YAML config (--feature-dir: on cached features),\n"
@@ -1574,6 +1658,7 @@ def _print_top_level_help() -> None:
         "  evaluate     score predictions against a cohort's targets\n"
         "  predict      predict a cohort with trained bundles: whole-slide maps or points, or one row per sample\n"
         "  compact-index  rewrite the append-only runs.csv with one row per run\n"
+        "  adopt-tilings  tie feature cache entries that record no tiling to the current one\n"
         "\n"
         "examples:\n"
         "  soma run /path/to/config.yaml\n"
@@ -1650,6 +1735,14 @@ def main(argv: list[str] | None = None) -> None:
 
     if args[0] == "predict":
         parser = _build_predict_parser()
+        parsed = parser.parse_args(args[1:])
+        code = parsed.func(parsed)
+        if code:
+            raise SystemExit(code)
+        return
+
+    if args[0] == "adopt-tilings":
+        parser = _build_adopt_tilings_parser()
         parsed = parser.parse_args(args[1:])
         code = parsed.func(parsed)
         if code:

@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
+import tifffile
 import yaml
 
 import soma
 from soma.cli import main as soma_main
+from soma.extract.cache import TILING_RECORD_METADATA_KEY, CacheTilingMismatch
 
 from tests.e2e.harness import (
     CPU_EXECUTION,
@@ -30,11 +33,13 @@ from tests.e2e.harness import (
 from soma.data import CachedSetSource
 from soma.extract.preprocessing.supplied_coordinates import coordinates_meta_path
 from tests.e2e.synthetic import (
+    BACKGROUND,
     SPACING_UM,
     SlideCohort,
     make_slide_cohort,
     write_coordinates_artifact,
 )
+from tests.whole_slides import write_mask
 
 TILE_PX = 32
 #: The tiling and pooled feature cache keys of the flagship scenario (pinned in slice 6c;
@@ -585,5 +590,147 @@ def test_user_supplied_coordinates_replace_tiling(
         "restored/bag_size",
         int(CachedSetSource(restored.run_dir / "features").load(edited["sample_id"]).shape[0]),
         counts[edited["sample_id"]],
+    )
+    artifact.assert_passed()
+
+
+def _with_tissue_masks(cohort: SlideCohort, root: Path) -> Path:
+    """The binary classification manifest with a tissue mask per slide (1 where the slide
+    is not background), written under ``root``."""
+    root.mkdir(parents=True, exist_ok=True)
+    frame = pd.read_csv(cohort.manifest("binary_classification"))
+    masks = []
+    for row in frame.itertuples():
+        image = tifffile.imread(row.image_path).astype(np.int16)
+        tissue = np.abs(image - BACKGROUND).sum(axis=-1) > 40
+        masks.append(str(write_mask(root / f"{row.sample_id}.tif", tissue)))
+    frame["mask_path"] = masks
+    manifest = root / "dataset.csv"
+    frame.to_csv(manifest, index=False)
+    return manifest
+
+
+def _tiling_tile_counts(cache_root: Path) -> dict[str, int]:
+    """The number of tiles of each slide in the tiling entry under ``cache_root``."""
+    counts = {}
+    for meta in cache_root.glob("tiling/*/artifacts/*.coordinates.meta.json"):
+        sample_id = json.loads(meta.read_text())["provenance"]["sample_id"]
+        counts[sample_id] = int(np.load(meta.with_name(meta.name.replace(".meta.json", ".npz")))["x"].shape[0])
+    return counts
+
+
+def test_a_slide_tiled_again_under_the_same_key_is_refused_then_extracted_again(
+    cohort, tmp_path, encoder_name, encoded_images, new_artifact
+):
+    """A feature entry is tied to the tiles its features came from.
+
+    The slides are tiled with their tissue masks. The tiling entry is then made again
+    under the same key, and one slide's mask now keeps the top half of its tissue: the
+    next run stops before any training, naming the slide and saying its tile set changed.
+    Under ``cache.on_identity_mismatch: reextract``, only that slide's new tiles are
+    encoded, the other slides are cache hits, and the run trains.
+    """
+    artifact = new_artifact("slide_mil_retiled_slide")
+    manifest = _with_tissue_masks(cohort, tmp_path / "masks")
+    config = _config(
+        cohort,
+        tmp_path,
+        encoder_name,
+        head={"name": "binary_classification"},
+        metrics=["auroc"],
+        cache_root=tmp_path / "cache",
+    )
+    config["cohort"]["records"] = str(manifest)
+    config["features"]["extraction"]["tiling"]["mask_backend"] = "tifffile"
+    config["features"]["extraction"]["segmentation"]["method"] = "precomputed_mask"
+
+    cold = run_soma(config, tmp_path / "config.yaml")
+    artifact.record_run("cold", cold)
+    artifact.check_training_reduced_loss("cold", cold)
+    tiles_before = _tiling_tile_counts(tmp_path / "cache")
+    artifact.check_equal("cold/tiles_encoded", sum(encoded_images), sum(tiles_before.values()))
+
+    # The same tiling key, made again: one slide's mask now selects other tiles.
+    retiled = cohort.sample_ids[0]
+    mask_path = tmp_path / "masks" / f"{retiled}.tif"
+    mask = tifffile.imread(mask_path)
+    mask[mask.shape[0] // 2 :] = 0
+    write_mask(mask_path, mask)
+    shutil.rmtree(tmp_path / "cache" / "tiling")
+    encoded_images.clear()
+    with pytest.raises(CacheTilingMismatch) as refused:
+        soma_main(["run", str(tmp_path / "config.yaml")])
+    message = str(refused.value)
+    artifact.check_equal("refused/one_sample", "holds 1 sample whose tiling changed" in message, True)
+    artifact.check_equal("refused/names_the_change", f"tile set changed: {retiled}" in message, True)
+    artifact.check_equal("refused/names_reextract", "cache.on_identity_mismatch: reextract" in message, True)
+    artifact.check_equal("refused/tiles_encoded", sum(encoded_images), 0)
+    tiles_after = _tiling_tile_counts(tmp_path / "cache")
+    artifact.check_equal(
+        "refused/only_one_slide_has_other_tiles",
+        sorted(sid for sid in tiles_before if tiles_after[sid] != tiles_before[sid]),
+        [retiled],
+    )
+
+    config["features"]["cache"]["on_identity_mismatch"] = "reextract"
+    reextracted = run_soma(config, tmp_path / "config.yaml")
+    artifact.record_run("reextracted", reextracted)
+    artifact.check_training_reduced_loss("reextracted", reextracted)
+    artifact.check_equal("reextracted/tiles_encoded", sum(encoded_images), tiles_after[retiled])
+    artifact.check_equal(
+        "reextracted/bag_size",
+        int(CachedSetSource(reextracted.run_dir / "features").load(retiled).shape[0]),
+        tiles_after[retiled],
+    )
+    artifact.assert_passed()
+
+
+def test_a_feature_entry_written_before_tiling_records_is_adopted_from_the_command_line(
+    cohort, tmp_path, encoder_name, encoded_images, new_artifact, capsys
+):
+    """A feature entry that records no tiling (written before entries recorded one) is
+    refused by the next run, which names ``soma adopt-tilings``. The command stamps every
+    slide, whose tiling is older than its features and has as many tiles, encoding
+    nothing; the run after it is a full cache hit with the same predictions."""
+    artifact = new_artifact("slide_mil_adopt_tilings")
+    config = _config(
+        cohort,
+        tmp_path,
+        encoder_name,
+        head={"name": "binary_classification"},
+        metrics=["auroc"],
+        cache_root=tmp_path / "cache",
+    )
+    config_path = tmp_path / "config.yaml"
+    first = run_soma(config, config_path)
+    artifact.record_run("first", first)
+    for path in (tmp_path / "cache" / "tile").glob("*/cache_metadata.json"):
+        metadata = json.loads(path.read_text())
+        metadata.pop(TILING_RECORD_METADATA_KEY)
+        path.write_text(json.dumps(metadata))
+
+    encoded_images.clear()
+    with pytest.raises(CacheTilingMismatch) as refused:
+        soma_main(["run", str(config_path)])
+    message = str(refused.value)
+    count = len(cohort.sample_ids)
+    artifact.check_equal("refused/counts_every_slide", f"holds {count} samples whose tiling changed" in message, True)
+    artifact.check_equal("refused/no_record", "no tiling record: " in message, True)
+    artifact.check_equal("refused/names_adopt_tilings", "soma adopt-tilings" in message, True)
+
+    capsys.readouterr()
+    soma_main(["adopt-tilings", str(config_path)])
+    report = capsys.readouterr().out
+    artifact.facts["adopt_tilings"] = report
+    artifact.check_equal("adopted/stamps_every_slide", f"{count} stamped, 0 listed, 0 refused" in report, True)
+    artifact.check_equal("adopted/tiles_encoded", sum(encoded_images), 0)
+
+    second = run_soma(config, config_path)
+    artifact.record_run("adopted", second)
+    artifact.check_equal("adopted/run/tiles_encoded", sum(encoded_images), 0)
+    artifact.check_equal(
+        "adopted/run/predictions_identical",
+        {k: sha256(p) for k, p in second.predictions().items()},
+        artifact.runs["first"]["predictions_sha256"],
     )
     artifact.assert_passed()
