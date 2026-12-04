@@ -338,13 +338,15 @@ sample whose sidecar names another slide reader than its current tiling is refus
 too (see below). A slide or patient is refused when a slide it was built from is
 refused in the tile entry. It is also refused when the tile entry already records
 another tiling for one of its slides, for example when the slide was tiled again
-after its tile features were extracted or stamped. A sample that fails only check 2
-is listed: its slide was tiled again after its features were extracted. A slide or
-patient is listed too when a slide it was built from is listed in the tile entry. Add
-``--include-retiled`` (``include_retiled=True``) to stamp the listed samples too. Use
-it only when you know that the new tiling holds the same tiles as the old one. For
-example, adding slides to a cohort tiles every slide again and rewrites every
-artifact, with the same tiles for the slides already there.
+after its tile features were extracted or stamped. A sample that has features while
+its current tiling has no tiles is refused as well (a patient, when none of its
+slides has tiles): features are computed from at least one tile. A sample that fails
+only check 2 is listed: its slide was tiled again after its features were extracted.
+A slide or patient is listed too when a slide it was built from is listed in the tile
+entry. Add ``--include-retiled`` (``include_retiled=True``) to stamp the listed
+samples too. Use it only when you know that the new tiling holds the same tiles as
+the old one. For example, adding slides to a cohort tiles every slide again and
+rewrites every artifact, with the same tiles for the slides already there.
 
 The command prints, for each entry, how many samples it stamped, listed and refused.
 A run still refuses the samples that were not stamped:

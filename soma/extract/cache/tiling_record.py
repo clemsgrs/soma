@@ -82,11 +82,12 @@ class TilingAdoption:
     than their features, or, in a slide or patient entry, they were built from tile
     features that were listed: they are stamped only with ``include_retiled``. ``refused``
     have features known to come from another tiling: computed from another number of
-    tiles, or read by another reader than their tiling's (as their sidecar names it); or,
-    in a slide or patient entry, built from tile features that were refused or are stale.
-    They are never stamped. ``stale`` are not among them: they have a signature and a
-    record that differs from their current tiling. Their record is left as it is (a run
-    refuses them), and a slide or patient built from them is refused.
+    tiles, read by another reader than their tiling's (as their sidecar names it), or
+    present while their tiling has no tiles; or, in a slide or patient entry, built from
+    tile features that were refused or are stale. They are never stamped. ``stale`` are
+    not among them: they have a signature and a record that differs from their current
+    tiling. Their record is left as it is (a run refuses them), and a slide or patient
+    built from them is refused.
     """
 
     kind: str
@@ -181,9 +182,9 @@ def adopt_tiling_records(
     recorded without tiles counts 0), the count equals its tiling's, and (2) its tiling's
     artifacts are not newer than its features. A sample is refused when it fails (1),
     when its tile or hierarchical sidecar names another reader than its tiling's (a
-    missing reader or ``auto`` cannot be checked), and when it is a slide or patient of
-    ``tiles_refused`` (its embedding was built from tile features the tile entry refused,
-    or found stale). A sample failing (2) only is listed, and so is a slide or patient of
+    missing reader or ``auto`` cannot be checked), when it has features and its tiling
+    has no tiles, and when it is a slide or patient of ``tiles_refused`` (its embedding
+    was built from tile features the tile entry refused, or found stale). A sample failing (2) only is listed, and so is a slide or patient of
     ``tiles_listed`` (built from tile features the tile entry listed); both are stamped
     with ``include_retiled``. A signed sample whose record differs from its current
     tiling is stale. An existing record is never changed. Every stamp is written in one
@@ -249,11 +250,14 @@ def _from_another_tiling(
     """Whether the features in ``payload``, of a sample not recorded empty, are known to
     come from another tiling than ``tiling``, read by the reader of ``record``.
 
-    In a tile or hierarchical entry, they are when the sidecar records another tile
+    They are when the tiling has no tiles: a payload is computed from at least one tile.
+    In a tile or hierarchical entry, they are also when the sidecar records another tile
     count, or names another reader (slide2vec writes the reader that read the tiles,
     under ``backend``). A sidecar, count or reader that is missing, and a reader that is
     ``auto``, cannot be checked.
     """
+    if tiling.num_tiles == 0:
+        return True
     count_field = _SIDECAR_TILE_COUNT.get(cache_kind)
     if count_field is None:  # slide and patient sidecars record no tile count and no reader
         return False

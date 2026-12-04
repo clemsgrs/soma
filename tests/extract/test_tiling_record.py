@@ -612,6 +612,38 @@ def test_adopt_tilings_stamps_features_whose_sidecar_names_no_reader(tmp_path, s
     assert (adopted.stamped, adopted.listed, adopted.refused) == (("slide00", "slide01"), (), ())
 
 
+@pytest.mark.parametrize("encoder", ["fake-slide", FAKE_PATIENT_ENCODER])
+def test_adopt_tilings_refuses_a_slide_or_patient_embedding_whose_slides_now_have_no_tiles(
+    tmp_path, slides, encoder
+):
+    """Only the slide or patient entry has no tiling record. slide01 (for a patient, every
+    slide of slide01's patient) is then tiled again without tiles, and the tile entry
+    records it without tiles: it passes nothing on. The slide or patient embedding was
+    built from tiles, so it is refused, even with ``include_retiled``, although its sidecar
+    records no tile count."""
+    images = _cohort(tmp_path, slides)
+    _extract(images, tmp_path, encoder=encoder)
+    kind = "slide" if encoder == "fake-slide" else "patient"
+    _as_written_before_tiling_records(tmp_path, kind=kind)
+    patient = _patient_of(slides, "slide01")
+    emptied = ["slide01"] if kind == "slide" else sorted(slides.loc[slides["patient_id"] == patient, "sample_id"])
+    for sample_id in emptied:
+        _write_tissue(Path(images[sample_id].mask_path), rows=(0, 0))
+    shutil.rmtree(tmp_path / "cache" / "tiling")
+    tile_features = _extract(images, tmp_path, on_identity_mismatch="reextract")  # the tile entry only
+    assert sorted(tile_features.empty_feature_samples) == emptied
+    ids = list(images.sample_ids) if kind == "slide" else sorted(slides["patient_id"].unique())
+    refused_id = "slide01" if kind == "slide" else patient
+
+    adopted = _adopt(images, tmp_path, encoder=encoder, include_retiled=True)
+
+    tile = adopted["tile"]
+    assert (tile.stamped, tile.listed, tile.refused, tile.stale) == ((), (), (), ())
+    entry = adopted[kind]
+    stamped = tuple(cache_id for cache_id in ids if cache_id != refused_id)
+    assert (entry.stamped, entry.listed, entry.refused) == (stamped, (), (refused_id,))
+
+
 def test_adopt_tilings_refuses_a_tiling_cache_that_is_not_a_complete_hit(tmp_path, slides, encoded):
     images = _cohort(tmp_path, slides, ["slide00", "slide01"])
     _extract(images, tmp_path)
