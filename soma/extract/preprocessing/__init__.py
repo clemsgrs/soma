@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -14,12 +15,14 @@ from hs2p.wsi import (
 
 __all__ = [
     "ARCHIVE_SETTINGS",
+    "REQUESTED_BACKENDS",
     "SAM2_PATH_KEYS",
     "derive_preprocessing_for_aggregator",
     "held_extraction",
     "is_annotation_sampling",
     "overlay_mask_on_slide",
     "save_overlay_preview",
+    "without_requested_backends",
     "write_coordinate_preview",
 ]
 
@@ -29,6 +32,20 @@ ARCHIVE_SETTINGS = ("read_tiles_from", "read_coordinates_from")
 #: The ``segmentation`` paths soma stores absolute, so a recorded or keyed extraction names
 #: the same files from any directory.
 SAM2_PATH_KEYS = ("sam2_checkpoint_path", "sam2_config_path")
+#: hs2p's record of the readers a ``TilingConfig`` names in ``backend`` and
+#: ``mask_backend``. hs2p fills it from them and tiles with it.
+REQUESTED_BACKENDS = ("requested_backend", "requested_mask_backend")
+
+
+def without_requested_backends(tiling: Mapping[str, Any]) -> dict[str, Any]:
+    """``tiling``, an hs2p ``TilingConfig`` in dict form, without hs2p's record of its
+    readers (:data:`REQUESTED_BACKENDS`).
+
+    The record is never an input of soma's. A config does not write it, and a tiling read
+    from a config or a ``plan.yaml`` drops it, so hs2p fills it from ``backend`` and
+    ``mask_backend``. Kept, it would name the old readers once ``backend`` is edited.
+    """
+    return {key: value for key, value in tiling.items() if key not in REQUESTED_BACKENDS}
 
 
 def held_extraction(extraction: PreprocessingConfig, *, where: str = "extraction") -> PreprocessingConfig:

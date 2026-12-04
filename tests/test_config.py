@@ -1,5 +1,6 @@
 """``soma.config``: seven sections mirroring the public callables, hydrated from YAML."""
 
+import copy
 from dataclasses import replace
 from pathlib import Path
 
@@ -204,6 +205,46 @@ def test_an_unknown_key_names_the_section_and_its_keys(tmp_path: Path):
         ExperimentConfig.from_dict(
             {"cohort": {"records": "d", "splits": "s"}, "features": {"extraction": {"tiling": {"spacing": 1}}}}
         )
+
+
+# --- hs2p's record of the readers ------------------------------------------------------
+#
+# hs2p fills a tiling's ``requested_backend`` and ``requested_mask_backend`` from
+# ``backend`` and ``mask_backend``, and tiles with them. They are never a config input.
+
+READER_RECORDS = {"requested_backend", "requested_mask_backend"}
+
+
+def test_a_dumped_config_holds_no_record_of_the_readers(tmp_path: Path):
+    config = ExperimentConfig.from_yaml(_write_yaml(tmp_path, ANNOTATED_SEGMENTATION))
+
+    for dumped in (config.to_dict(), yaml.safe_load(config.to_yaml())):
+        tiling = dumped["features"]["extraction"]["tiling"]
+        assert (tiling["backend"], tiling["mask_backend"]) == ("auto", "openslide")
+        assert not READER_RECORDS & set(tiling)
+
+
+def _dumped_with_the_record() -> dict:
+    """``ANNOTATED_SEGMENTATION`` as soma dumped it before it left the record out."""
+    older = copy.deepcopy(ANNOTATED_SEGMENTATION)
+    older["features"]["extraction"]["tiling"].update(requested_backend="auto", requested_mask_backend="openslide")
+    return older
+
+
+def test_a_config_dumped_with_the_record_loads_as_the_same_config(tmp_path: Path):
+    older = ExperimentConfig.from_yaml(_write_yaml(tmp_path, _dumped_with_the_record(), "older.yaml"))
+
+    assert older == ExperimentConfig.from_yaml(_write_yaml(tmp_path, ANNOTATED_SEGMENTATION))
+
+
+@pytest.mark.parametrize("reader", ["backend", "mask_backend"])
+def test_an_edited_reader_is_the_one_hs2p_tiles_with(tmp_path: Path, reader: str):
+    edited = _dumped_with_the_record()
+    edited["features"]["extraction"]["tiling"][reader] = "tifffile"
+
+    tiling = ExperimentConfig.from_yaml(_write_yaml(tmp_path, edited)).features.extraction.tiling
+
+    assert getattr(tiling, reader) == getattr(tiling, f"requested_{reader}") == "tifffile"
 
 
 def test_overrides_merge_into_the_yaml_sections(tmp_path: Path):

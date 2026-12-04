@@ -705,8 +705,6 @@ eva/camelyon16_small@uni2:
         grid: contour
         mask_backend: auto
         overlap: 0.0
-        requested_backend: auto
-        requested_mask_backend: auto
         requested_spacing_um: 0.25
         requested_tile_size_px: 224
         tolerance: 0.05
@@ -900,8 +898,6 @@ eva/consep@uni2:
         grid: contour
         mask_backend: auto
         overlap: 0.0
-        requested_backend: auto
-        requested_mask_backend: auto
         requested_spacing_um: 0.25
         requested_tile_size_px: 224
         tolerance: 0.05
@@ -1100,8 +1096,6 @@ eva/monusac@virchow2+knobs:
         grid: contour
         mask_backend: auto
         overlap: 0.0
-        requested_backend: auto
-        requested_mask_backend: auto
         requested_spacing_um: 0.25
         requested_tile_size_px: 224
         tolerance: 0.05
@@ -1303,8 +1297,6 @@ eva/panda_small@virchow2+knobs:
         grid: contour
         mask_backend: auto
         overlap: 0.0
-        requested_backend: auto
-        requested_mask_backend: auto
         requested_spacing_um: 0.5
         requested_tile_size_px: 224
         tolerance: 0.05
@@ -1651,8 +1643,6 @@ hest/IDC@uni2:
         grid: contour
         mask_backend: auto
         overlap: 0.0
-        requested_backend: auto
-        requested_mask_backend: auto
         requested_spacing_um: 0.5
         requested_tile_size_px: 224
         tolerance: 0.05
@@ -1794,8 +1784,6 @@ hest/LUNG@virchow2+knobs:
         grid: contour
         mask_backend: auto
         overlap: 0.0
-        requested_backend: auto
-        requested_mask_backend: auto
         requested_spacing_um: 0.5
         requested_tile_size_px: 224
         tolerance: 0.05

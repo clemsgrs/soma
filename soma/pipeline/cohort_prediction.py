@@ -560,17 +560,16 @@ def _extraction(recorded: Mapping[str, Any], given: Any) -> dict[str, Any]:
     import slide2vec
 
     from soma.config import hydrate
-    from soma.extract.preprocessing import held_extraction
+    from soma.extract.preprocessing import held_extraction, without_requested_backends
 
     data = copy.deepcopy(plain(given)) if given is not None else {}
     if not isinstance(data, dict):
         raise ValueError(f"extraction must be a mapping, got {type(given).__name__}")
     reader = None
     if isinstance(data.get("tiling"), Mapping):
-        tiling = dict(data["tiling"])
+        # hs2p's record of the readers, which a saved plan.yaml holds, is not a setting.
+        tiling = without_requested_backends(data["tiling"])
         reader = tiling.pop("backend", None)
-        # hs2p's record of the requested reader, which a saved plan.yaml holds.
-        tiling.pop("requested_backend", None)
         if tiling:
             data["tiling"] = tiling
         else:
@@ -601,7 +600,6 @@ def _extraction(recorded: Mapping[str, Any], given: Any) -> dict[str, Any]:
         "decode their pixels differently than in training.",
         stacklevel=4,
     )
-    tiling = {key: value for key, value in tiling.items() if key != "requested_backend"}
     return plain(hydrate(slide2vec.PreprocessingConfig, {**expected, "tiling": {**tiling, "backend": reader}}))
 
 

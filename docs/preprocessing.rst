@@ -83,7 +83,9 @@ Tiling configuration
 
 - ``tiling`` is hs2p's ``TilingConfig`` (``requested_spacing_um``,
   ``requested_tile_size_px``, ``tolerance``, ``overlap``, ``backend``,
-  ``mask_backend``);
+  ``mask_backend``). Its ``requested_backend`` and ``requested_mask_backend``
+  are not settings: hs2p copies them from ``backend`` and ``mask_backend``. A
+  saved config does not hold them, and soma ignores them when it reads one;
 - ``segmentation`` is hs2p's ``SegmentationConfig`` (``method``, ``downsample``,
   ``sam2_device``, ``sam2_num_workers``, ...);
 - ``filter`` is hs2p's ``FilterConfig`` (``a_t``, ``ref_tile_size``, ...);
