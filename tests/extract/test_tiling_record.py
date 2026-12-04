@@ -201,13 +201,19 @@ KINDS = {"tile": {}, "hierarchical": {"region_tile_multiple": 2}}
 
 @pytest.mark.parametrize("kind", KINDS)
 def test_a_sample_tiled_again_with_another_tile_set_is_refused(tmp_path, slides, kind):
+    """slide01 is tiled again with tissue in the other half of the slide: another tile
+    set with as many tiles, so only the coordinates tell the two apart."""
     images = _cohort(tmp_path, slides)
+    _write_tissue(Path(images["slide01"].mask_path), rows=(0, SIDE // 2))
     _extract(images, tmp_path, **KINDS[kind])
-    _retile(tmp_path, images, "slide01", rows=(0, SIDE // 2))
+    before = _tile_origins(tmp_path)["slide01"]
+    _retile(tmp_path, images, "slide01", rows=(SIDE // 2, SIDE))
 
     with pytest.raises(CacheTilingMismatch) as refused:
         _extract(images, tmp_path, **KINDS[kind])
 
+    after = _tile_origins(tmp_path)["slide01"]
+    assert after != before and len(after[0]) == len(before[0])
     message = str(refused.value)
     assert "1 sample" in message
     assert "tile set changed: slide01" in message
