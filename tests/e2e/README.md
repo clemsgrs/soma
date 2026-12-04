@@ -78,6 +78,8 @@ if the correct pixels, features and labels reach it.
 | `extraction_progress_failing_hook` | a hook that raises is logged once as a warning with its traceback, is still called up to `finished`, and the features equal a run without a hook |
 | `extraction_progress_caller_reporter` | a slide2vec reporter the caller activated receives the same event kinds with the hook as without it, none of soma's own, and is closed once |
 | `extraction_progress_pipeline` | `Pipeline(on_extraction_progress=...)` reports one cycle for a single encoder and one per member of a composite encoder, each named by its encoder |
+| `tiling_cache_resume_added_slide` | `soma.extract` with slide2vec's `resume` on, three times in one output directory on the tiling cache: three slides, then the same three and one more, then all four again. The second run reads only the added slide, and every cached tiling file of the first run keeps its modification time. The third run reads no slide and encodes no tile |
+| `tiling_cache_rerun_added_slide` | the same three runs with `resume` off: the second run tiles every slide again, and the third reads no slide and encodes no tile |
 
 Every scenario that trains to a metric checks that training loss fell (last epoch ≤
 0.9 × first epoch), as well as checking its metric thresholds.

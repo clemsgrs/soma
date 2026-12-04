@@ -101,6 +101,15 @@ def _canonical_artifact_destination(
     return artifacts_dir / f"{stem}{suffix}"
 
 
+def _is_same_file(source: Path, destination: Path) -> bool:
+    """Whether ``source`` already is ``destination``, through a symlink or a relative path
+    too: a resumed run lists the cached artifacts it reused, in place."""
+    try:
+        return source.samefile(destination)
+    except FileNotFoundError:
+        return False
+
+
 def _clear_directory_for_stub(tiling_dir: Path) -> None:
     tiling_dir.mkdir(parents=True, exist_ok=True)
     for path in list(tiling_dir.iterdir()):
@@ -416,7 +425,8 @@ def write_tiling_cache_payload(
                 previews_dir=cache_resolution.previews_dir,
             )
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source_path, destination)
+            if not _is_same_file(source_path, destination):
+                shutil.copyfile(source_path, destination)
             rewritten[column_name] = str(destination.resolve())
         rows_by_stem[sample_cache_stem] = rewritten
 

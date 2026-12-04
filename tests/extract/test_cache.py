@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import errno
 import csv
+import os
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -553,6 +554,56 @@ def test_write_tiling_cache_payload_rewrites_paths_into_cache(tmp_path: Path):
     assert "sample_cache_stem" in set(recorded.columns)
     assert len(list(resolution.artifacts_dir.glob("*.npz"))) == 1
     assert len(list((resolution.previews_dir / "mask").glob("*.jpg"))) == 1
+
+
+@pytest.mark.parametrize("spelling", ["symlink", "relative"])
+def test_write_tiling_cache_payload_leaves_the_cached_artifacts_a_resumed_run_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
+):
+    """A resumed run lists the cached artifacts it reused in place, here through a symlink
+    or a path relative to the working directory: each stays as it is, modification time
+    included, and its row names it at its place in the cache."""
+    dataset = _make_dataset(tmp_path, rows=[{"sample_id": "s1", "image_path": "/slides/s1.svs", "label": "tumor"}])
+    resolution = resolve_tiling_cache(
+        cache_root=tmp_path / "tiling_cache",
+        images=dataset,
+        preprocessing=extraction(0.5, 224),
+    )
+    stem = resolution.cache_stem_by_id["s1"]
+    cached = {
+        "coordinates_npz_path": resolution.artifacts_dir / f"{stem}.coordinates.npz",
+        "coordinates_meta_path": resolution.artifacts_dir / f"{stem}.coordinates.meta.json",
+        "mask_preview_path": resolution.previews_dir / "mask" / f"{stem}.jpg",
+        "tiling_preview_path": resolution.previews_dir / "tiling" / f"{stem}.jpg",
+    }
+    stamp_ns = 1_577_836_800 * 10**9
+    live_dir = tmp_path / "live"
+    live_dir.mkdir()
+    monkeypatch.chdir(tmp_path)
+    listed: dict[str, Path] = {}
+    for column, path in cached.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"cached")
+        os.utime(path, ns=(stamp_ns, stamp_ns))
+        if spelling == "symlink":
+            listed[column] = live_dir / f"{column}.link"
+            listed[column].symlink_to(path)
+        else:
+            listed[column] = path.relative_to(tmp_path)
+    (live_dir / "process_list.csv").write_text(
+        "sample_id,image_path,mask_path,requested_backend,backend,tiling_status,num_tiles,coordinates_npz_path,coordinates_meta_path,mask_preview_path,tiling_preview_path,annotation,error,traceback\n"
+        f"s1,/slides/s1.svs,,openslide,openslide,success,1,{listed['coordinates_npz_path']},{listed['coordinates_meta_path']},{listed['mask_preview_path']},{listed['tiling_preview_path']},,,\n",
+        encoding="utf-8",
+    )
+
+    write_tiling_cache_payload(live_dir=live_dir, cache_resolution=resolution)
+
+    assert {column: path.stat().st_mtime_ns for column, path in cached.items()} == dict.fromkeys(cached, stamp_ns)
+    assert {column: path.read_bytes() for column, path in cached.items()} == dict.fromkeys(cached, b"cached")
+    recorded = pd.read_csv(resolution.process_list_path)
+    assert {column: recorded.loc[0, column] for column in cached} == {
+        column: str(path.resolve()) for column, path in cached.items()
+    }
 
 
 def test_write_feature_payload_writes_tensor_directly_to_features_dir(tmp_path: Path):
