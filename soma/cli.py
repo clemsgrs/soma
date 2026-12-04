@@ -1579,10 +1579,12 @@ def _build_adopt_tilings_parser() -> argparse.ArgumentParser:
             "tiles and never encodes: the tiling cache must be a complete hit. A sample with "
             "features and no tiling record is stamped when its features have as many tiles as "
             "its tiling (where the entry records a tile count) and its tiling is not newer "
-            "than its features. A sample with another tile count is refused. A sample tiled "
-            "again after its features were extracted is listed, and stamped only with "
-            "--include-retiled. An existing record is never changed. The reader of an old "
-            "entry is not recorded, so it cannot be checked."
+            "than its features. A sample with another tile count is refused, and so is a "
+            "sample whose tile or hierarchical sidecar names another slide reader than its "
+            "tiling. A sample tiled again after its features were extracted is listed, and "
+            "stamped only with --include-retiled. An existing record is never changed. The "
+            "reader is checked only where a tile or hierarchical sidecar names it: slide "
+            "and patient sidecars name none."
         ),
     )
     parser.add_argument("config", help="Run YAML: the extraction is resolved as soma run resolves it.")

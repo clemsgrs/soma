@@ -78,14 +78,15 @@ class TilingAdoption:
     """What :func:`soma.extract.adopt_tilings` did to one feature entry.
 
     Only samples with a signature and no tiling record are looked at. ``stamped`` now
-    record their current tiling. ``listed`` passed the tile-count check, but their tiling
-    is newer than their features, or, in a slide or patient entry, they were built from
-    tile features that were listed: they are stamped only with ``include_retiled``.
-    ``refused`` have features computed from another number of tiles, or, in a slide or
-    patient entry, built from tile features that were refused or are stale: they are never
-    stamped. ``stale`` are not among them: they have a signature and a record that differs
-    from their current tiling. Their record is left as it is (a run refuses them), and a
-    slide or patient built from them is refused.
+    record their current tiling. ``listed`` passed the checks, but their tiling is newer
+    than their features, or, in a slide or patient entry, they were built from tile
+    features that were listed: they are stamped only with ``include_retiled``. ``refused``
+    have features known to come from another tiling: computed from another number of
+    tiles, or read by another reader than their tiling's (as their sidecar names it); or,
+    in a slide or patient entry, built from tile features that were refused or are stale.
+    They are never stamped. ``stale`` are not among them: they have a signature and a
+    record that differs from their current tiling. Their record is left as it is (a run
+    refuses them), and a slide or patient built from them is refused.
     """
 
     kind: str
@@ -97,7 +98,8 @@ class TilingAdoption:
 
 
 #: The sidecar field that holds the number of tiles a sample's features were computed
-#: from, for the entry kinds whose sidecars record one.
+#: from, for the entry kinds whose sidecars record one. These sidecars also name the
+#: reader that read the tiles, under ``backend``.
 _SIDECAR_TILE_COUNT = {"tile": "num_tiles", "hierarchical": "num_regions"}
 
 
@@ -177,13 +179,15 @@ def adopt_tiling_records(
 
     A sample is stamped when (1) where its sidecar records a tile count (a sample
     recorded without tiles counts 0), the count equals its tiling's, and (2) its tiling's
-    artifacts are not newer than its features. A sample failing (1) is refused, and so is
-    a slide or patient of ``tiles_refused``: its embedding was built from tile features
-    the tile entry refused, or found stale. A sample failing (2) only is listed, and so is
-    a slide or patient of ``tiles_listed`` (built from tile features the tile entry
-    listed); both are stamped with ``include_retiled``. A signed sample whose record
-    differs from its current tiling is stale. An existing record is never changed. Every
-    stamp is written in one metadata update.
+    artifacts are not newer than its features. A sample is refused when it fails (1),
+    when its tile or hierarchical sidecar names another reader than its tiling's (a
+    missing reader or ``auto`` cannot be checked), and when it is a slide or patient of
+    ``tiles_refused`` (its embedding was built from tile features the tile entry refused,
+    or found stale). A sample failing (2) only is listed, and so is a slide or patient of
+    ``tiles_listed`` (built from tile features the tile entry listed); both are stamped
+    with ``include_retiled``. A signed sample whose record differs from its current
+    tiling is stale. An existing record is never changed. Every stamp is written in one
+    metadata update.
     """
     if resolution.tiling_records is None or not resolution.metadata_path.is_file():
         return None
@@ -191,7 +195,6 @@ def adopt_tiling_records(
     signatures = metadata.get("sample_identity_signature_by_id", {})
     recorded = dict(metadata.get(TILING_RECORD_METADATA_KEY, {}))
     empty = {str(key) for key in metadata.get("empty_sample_ids", [])}
-    count_field = _SIDECAR_TILE_COUNT.get(resolution.cache_kind)
     stamped: list[str] = []
     listed: list[str] = []
     refused: list[str] = []
@@ -211,16 +214,16 @@ def adopt_tiling_records(
         tiling = tilings[cache_id]
         payload = resolution.feature_path_for_id(cache_id)
         if key in empty:
-            same_count, retiled = tiling.num_tiles == 0, False
+            other_tiling, retiled = tiling.num_tiles != 0, False
         elif not payload.is_file():
             # Nothing to check: left without a record, so a run refuses it, and
             # reextract builds it again.
             continue
         else:
-            same_count = _recorded_tile_count(payload, count_field) in (None, tiling.num_tiles)
+            other_tiling = _from_another_tiling(payload, resolution.cache_kind, tiling, record)
             artifact_times = [path.stat().st_mtime_ns for path in tiling.artifacts if path.is_file()]
             retiled = max(artifact_times, default=0) > payload.stat().st_mtime_ns
-        if not same_count or cache_id in tiles_refused:
+        if other_tiling or cache_id in tiles_refused:
             refused.append(cache_id)
         elif (retiled or cache_id in tiles_listed) and not include_retiled:
             listed.append(cache_id)
@@ -240,13 +243,38 @@ def adopt_tiling_records(
     )
 
 
-def _recorded_tile_count(payload: Path, field: str | None) -> int | None:
-    """The tile count the sidecar of ``payload`` records in ``field``, if any."""
-    sidecar = payload.with_name(f"{payload.stem}.meta.json")
-    if field is None or not sidecar.is_file():
-        return None
-    count = json.loads(sidecar.read_text(encoding="utf-8")).get(field)
-    return None if count is None else int(count)
+def _from_another_tiling(
+    payload: Path, cache_kind: str, tiling: SampleTiling, record: Mapping[str, str]
+) -> bool:
+    """Whether the features in ``payload``, of a sample not recorded empty, are known to
+    come from another tiling than ``tiling``, read by the reader of ``record``.
+
+    In a tile or hierarchical entry, they are when the sidecar records another tile
+    count, or names another reader (slide2vec writes the reader that read the tiles,
+    under ``backend``). A sidecar, count or reader that is missing, and a reader that is
+    ``auto``, cannot be checked.
+    """
+    count_field = _SIDECAR_TILE_COUNT.get(cache_kind)
+    if count_field is None:  # slide and patient sidecars record no tile count and no reader
+        return False
+    sidecar = _sidecar(payload)
+    count = sidecar.get(count_field)
+    if count is not None and int(count) != tiling.num_tiles:
+        return True
+    readers = {_reader(sidecar.get("backend")), _reader(record.get("reader"))}
+    return None not in readers and len(readers) == 2
+
+
+def _sidecar(payload: Path) -> dict[str, Any]:
+    """The sidecar of ``payload``; empty when there is none."""
+    path = payload.with_name(f"{payload.stem}.meta.json")
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def _reader(value: Any) -> str | None:
+    """``value`` as a concrete reader name; None when it names none, or ``auto``."""
+    reader = value.strip().lower() if isinstance(value, str) else ""
+    return None if reader in ("", "auto") else reader
 
 
 def checked_metadata(

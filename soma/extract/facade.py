@@ -151,10 +151,14 @@ def adopt_tilings(
     1. where the feature sidecar records a tile count, the count equals the tiling's;
     2. the tiling artifact is not newer than the feature payload.
 
-    A sample that fails check 1 is never stamped. A sample that fails only check 2 is
-    listed, and stamped only with ``include_retiled``: use it when the tiling was made
-    again with the same tiles, for example after a cohort grew. The reader that read an
-    old entry's tiles is not recorded, so it cannot be checked.
+    A sample that fails check 1 is never stamped. Neither is a sample whose tile or
+    hierarchical sidecar names another slide reader than its tiling's. A sample that
+    fails only check 2 is listed, and stamped only with ``include_retiled``: use it when
+    the tiling was made again with the same tiles, for example after a cohort grew.
+
+    The reader is checked only where a tile or hierarchical sidecar names it. Slide and
+    patient sidecars name none: a slide or patient is checked through the tile entry it
+    was built from. A sidecar that names no reader, or ``auto``, cannot be checked.
 
     Returns:
         One :class:`~soma.extract.TilingAdoption` per feature entry of the extraction

@@ -237,11 +237,13 @@ Available commands
    refuses a tiling cache that is not a complete hit. A sample is
    stamped when its features have as many tiles as its tiling (where the
    entry records a tile count), and its tiling is not newer than its
-   features. A sample with another tile count is refused. A sample tiled
-   again after its features were extracted is listed, and stamped only
-   with ``--include-retiled``. An existing record is never changed. It
-   prints, for each entry, how many samples it stamped, listed and
-   refused. The same in Python: :func:`soma.extract.adopt_tilings`. See
+   features. A sample with another tile count is refused, and so is a
+   sample whose tile or hierarchical sidecar names another slide reader
+   than its tiling. A sample tiled again after its features were
+   extracted is listed, and stamped only with ``--include-retiled``. An
+   existing record is never changed. It prints, for each entry, how many
+   samples it stamped, listed and refused. The same in Python:
+   :func:`soma.extract.adopt_tilings`. See
    :ref:`tiling-record`.
 
 Benchmarking commands

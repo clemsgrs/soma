@@ -556,6 +556,62 @@ def test_adopt_tilings_lists_a_slide_or_patient_built_from_listed_tile_features(
     assert (retiled[kind].stamped, retiled[kind].listed, retiled[kind].refused) == ((listed_id,), (), ())
 
 
+def _tile_sidecars(root: Path) -> list[Path]:
+    """The sidecars of the tile or hierarchical feature entry under ``root``, by sample id."""
+    return sorted(
+        path
+        for kind in ("tile", "hierarchical")
+        for path in (root / "cache").rglob(f"{kind}_embeddings/*.meta.json")
+    )
+
+
+@pytest.mark.parametrize("level", ADOPTED)
+def test_adopt_tilings_refuses_features_whose_sidecar_names_another_reader(tmp_path, slides, monkeypatch, level):
+    """The features were read by cuCIM under ``auto``, which now resolves to ASAP: the
+    tiling is made again with the same tiles. Tile and hierarchical sidecars name the
+    reader that read the features, so they are refused, even with ``include_retiled``. A
+    slide or patient built from those tile features is refused with them, although its
+    own sidecar names no reader."""
+    encoder, fields, kinds = ADOPTED[level]
+    images = _cohort(tmp_path, slides, ["slide00", "slide01"])
+    _auto_resolves_to(monkeypatch, "cucim")
+    _extract(images, tmp_path, encoder=encoder, tiling_fields=AUTO_SLIDES, **fields)
+    _as_written_before_tiling_records(tmp_path)
+    assert {json.loads(path.read_text()).get("backend") for path in _tile_sidecars(tmp_path)} == {"cucim"}
+    _auto_resolves_to(monkeypatch, "asap")
+    with pytest.raises(CacheTilingMismatch):  # tiles the slides again, then refuses the entry
+        _extract(images, tmp_path, encoder=encoder, tiling_fields=AUTO_SLIDES, **fields)
+
+    adopted = _adopt(images, tmp_path, encoder=encoder, tiling_fields=AUTO_SLIDES, include_retiled=True, **fields)
+
+    assert sorted(adopted) == kinds
+    patients = tuple(sorted({_patient_of(slides, sample_id) for sample_id in images.sample_ids}))
+    for kind, entry in adopted.items():
+        ids = patients if kind == "patient" else ("slide00", "slide01")
+        assert (entry.stamped, entry.listed, entry.refused) == ((), (), ids)
+    assert set(_records(tmp_path).values()) == {None}
+
+
+def test_adopt_tilings_stamps_features_whose_sidecar_names_no_reader(tmp_path, slides, monkeypatch):
+    """A sidecar that names no reader, or ``auto``, cannot be checked against the reader
+    of the current tiling: its sample is stamped as a sample with no reader to check."""
+    images = _cohort(tmp_path, slides, ["slide00", "slide01"])
+    _auto_resolves_to(monkeypatch, "cucim")
+    _extract(images, tmp_path, tiling_fields=AUTO_SLIDES)
+    _as_written_before_tiling_records(tmp_path)
+    for path, backend in zip(_tile_sidecars(tmp_path), (None, "auto")):
+        sidecar = json.loads(path.read_text())
+        assert sidecar.pop("backend") == "cucim"
+        path.write_text(json.dumps(sidecar if backend is None else {**sidecar, "backend": backend}))
+    _auto_resolves_to(monkeypatch, "asap")
+    with pytest.raises(CacheTilingMismatch):  # tiles the slides again, then refuses the entry
+        _extract(images, tmp_path, tiling_fields=AUTO_SLIDES)
+
+    adopted = _adopt(images, tmp_path, tiling_fields=AUTO_SLIDES, include_retiled=True)["tile"]
+
+    assert (adopted.stamped, adopted.listed, adopted.refused) == (("slide00", "slide01"), (), ())
+
+
 def test_adopt_tilings_refuses_a_tiling_cache_that_is_not_a_complete_hit(tmp_path, slides, encoded):
     images = _cohort(tmp_path, slides, ["slide00", "slide01"])
     _extract(images, tmp_path)
