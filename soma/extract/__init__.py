@@ -1,7 +1,9 @@
 """``soma.extract``: the verb features enter soma through, and its namespace.
 
 ``soma.extract(images, *, encoder, cache, ...)`` reads an image manifest and returns the
-source the extraction produced (:func:`soma.extract.extract`, ADR 0021). The namespace
+source the extraction produced (:func:`soma.extract.extract`, ADR 0021).
+:func:`adopt_tilings` ties the feature entries of the same extraction, written before
+entries recorded their tiling, to the current tiling of their samples. The namespace
 also holds :func:`live_encoder`, the only place the live grid path speaks slide2vec: it
 prepares slide2vec's ``DenseEncodeKit`` and wraps it in a :class:`FrozenEncoder`, the
 parameter-free encoder stage of :class:`~soma.models.DenseModel`.
@@ -16,7 +18,8 @@ import sys
 from types import ModuleType
 
 from soma.extract.contracts import FeatureSource, PooledFeatureSource
-from soma.extract.facade import extract
+from soma.extract.cache.tiling_record import TilingAdoption
+from soma.extract.facade import adopt_tilings, extract
 from soma.extract.live import FrozenEncoder, live_encoder
 from soma.extract.progress import ExtractionProgress
 from soma.extract.rois import RoiSet
@@ -27,6 +30,8 @@ __all__ = [
     "FrozenEncoder",
     "PooledFeatureSource",
     "RoiSet",
+    "TilingAdoption",
+    "adopt_tilings",
     "extract",
     "live_encoder",
 ]

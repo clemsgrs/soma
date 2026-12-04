@@ -236,6 +236,8 @@ class TilingCacheResolution(BaseCacheResolution):
     artifacts_dir: Path
     cache_ids: tuple[str, ...]
     cache_stem_by_id: dict[str, str]
+    #: Why the entry is not complete, as its resolution logs it.
+    reason: str | None = None
 
     @property
     def previews_dir(self) -> Path:

@@ -14,7 +14,7 @@ import yaml
 
 import soma
 from soma.cli import main as soma_main
-from soma.extract.cache import CacheTilingMismatch
+from soma.extract.cache import TILING_RECORD_METADATA_KEY, CacheTilingMismatch
 
 from tests.e2e.harness import (
     CPU_EXECUTION,
@@ -681,5 +681,56 @@ def test_a_slide_tiled_again_under_the_same_key_is_refused_then_extracted_again(
         "reextracted/bag_size",
         int(CachedSetSource(reextracted.run_dir / "features").load(retiled).shape[0]),
         tiles_after[retiled],
+    )
+    artifact.assert_passed()
+
+
+def test_a_feature_entry_written_before_tiling_records_is_adopted_from_the_command_line(
+    cohort, tmp_path, encoder_name, encoded_images, new_artifact, capsys
+):
+    """A feature entry that records no tiling (written before entries recorded one) is
+    refused by the next run, which names ``soma adopt-tilings``. The command stamps every
+    slide, whose tiling is older than its features and has as many tiles, encoding
+    nothing; the run after it is a full cache hit with the same predictions."""
+    artifact = new_artifact("slide_mil_adopt_tilings")
+    config = _config(
+        cohort,
+        tmp_path,
+        encoder_name,
+        head={"name": "binary_classification"},
+        metrics=["auroc"],
+        cache_root=tmp_path / "cache",
+    )
+    config_path = tmp_path / "config.yaml"
+    first = run_soma(config, config_path)
+    artifact.record_run("first", first)
+    for path in (tmp_path / "cache" / "tile").glob("*/cache_metadata.json"):
+        metadata = json.loads(path.read_text())
+        metadata.pop(TILING_RECORD_METADATA_KEY)
+        path.write_text(json.dumps(metadata))
+
+    encoded_images.clear()
+    with pytest.raises(CacheTilingMismatch) as refused:
+        soma_main(["run", str(config_path)])
+    message = str(refused.value)
+    count = len(cohort.sample_ids)
+    artifact.check_equal("refused/counts_every_slide", f"holds {count} samples whose tiling changed" in message, True)
+    artifact.check_equal("refused/no_record", "no tiling record: " in message, True)
+    artifact.check_equal("refused/names_adopt_tilings", "soma adopt-tilings" in message, True)
+
+    capsys.readouterr()
+    soma_main(["adopt-tilings", str(config_path)])
+    report = capsys.readouterr().out
+    artifact.facts["adopt_tilings"] = report
+    artifact.check_equal("adopted/stamps_every_slide", f"{count} stamped, 0 listed, 0 refused" in report, True)
+    artifact.check_equal("adopted/tiles_encoded", sum(encoded_images), 0)
+
+    second = run_soma(config, config_path)
+    artifact.record_run("adopted", second)
+    artifact.check_equal("adopted/run/tiles_encoded", sum(encoded_images), 0)
+    artifact.check_equal(
+        "adopted/run/predictions_identical",
+        {k: sha256(p) for k, p in second.predictions().items()},
+        artifact.runs["first"]["predictions_sha256"],
     )
     artifact.assert_passed()

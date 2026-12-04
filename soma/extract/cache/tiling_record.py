@@ -32,6 +32,7 @@ import numpy as np
 
 from soma.extract.cache._types import FeatureCacheResolution
 from soma.extract.cache.feature_identity import CacheFeatureIdentityMismatch
+from soma.extract.cache.io import _load_metadata, _write_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -51,10 +52,46 @@ class TilingCheck:
 
     ``records`` holds the current record of each sample soma tiled, by cache id.
     ``on_mismatch`` is ``cache.on_identity_mismatch``: ``error`` or ``reextract``.
+    ``adopting`` resolves the entry for :func:`adopt_tiling_records` instead: an absent
+    entry is not created, an entry that cannot be reused is refused rather than deleted,
+    and the records are not checked.
     """
 
     records: Mapping[str, dict[str, str]]
     on_mismatch: str = "error"
+    adopting: bool = False
+
+
+@dataclass(frozen=True)
+class SampleTiling:
+    """What adoption checks a sample's features against: the number of tiles of its
+    current tiling, and the tiling's artifact files."""
+
+    num_tiles: int
+    artifacts: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class TilingAdoption:
+    """What :func:`soma.extract.adopt_tilings` did to one feature entry.
+
+    Only samples with a signature and no tiling record are looked at. ``stamped`` now
+    record their current tiling. ``listed`` passed the tile-count check, but their tiling
+    is newer than their features: they are stamped only with ``include_retiled``.
+    ``refused`` have features computed from another number of tiles: they are never
+    stamped.
+    """
+
+    kind: str
+    cache_dir: Path
+    stamped: tuple[str, ...]
+    listed: tuple[str, ...]
+    refused: tuple[str, ...]
+
+
+#: The sidecar field that holds the number of tiles a sample's features were computed
+#: from, for the entry kinds whose sidecars record one.
+_SIDECAR_TILE_COUNT = {"tile": "num_tiles", "hierarchical": "num_regions"}
 
 
 def tiling_record(tiling_result: Any, *, reader: str) -> dict[str, str]:
@@ -82,13 +119,8 @@ def patient_tiling_check(images: Any, check: TilingCheck) -> TilingCheck:
     slide's reader joined by ``+`` in the same order when they differ. A patient none of
     whose slides soma tiled records nothing.
     """
-    by_patient: dict[str, list[dict[str, str]]] = {}
-    for sample in images:
-        record = check.records.get(str(sample.sample_id))
-        if sample.patient_id is not None and record is not None:
-            by_patient.setdefault(str(sample.patient_id), []).append(record)
     combined = {}
-    for patient_id, records in by_patient.items():
+    for patient_id, records in _by_patient(images, check.records).items():
         ordered = sorted(records, key=lambda record: (record["tiles"], record["reader"]))
         tiles = json.dumps([record["tiles"] for record in ordered])
         readers = [record["reader"] for record in ordered]
@@ -96,7 +128,98 @@ def patient_tiling_check(images: Any, check: TilingCheck) -> TilingCheck:
             "tiles": hashlib.sha256(tiles.encode("utf-8")).hexdigest()[:16],
             "reader": readers[0] if len(set(readers)) == 1 else "+".join(readers),
         }
-    return TilingCheck(records=combined, on_mismatch=check.on_mismatch)
+    return TilingCheck(records=combined, on_mismatch=check.on_mismatch, adopting=check.adopting)
+
+
+def patient_tilings(images: Any, tilings: Mapping[str, SampleTiling]) -> dict[str, SampleTiling]:
+    """The tilings of each patient's slides together: their tiles and artifacts."""
+    return {
+        patient_id: SampleTiling(
+            num_tiles=sum(tiling.num_tiles for tiling in slides),
+            artifacts=tuple(path for tiling in slides for path in tiling.artifacts),
+        )
+        for patient_id, slides in _by_patient(images, tilings).items()
+    }
+
+
+def _by_patient(images: Any, by_sample: Mapping[str, Any]) -> dict[str, list[Any]]:
+    """The values of ``by_sample`` grouped by the patient of their sample."""
+    grouped: dict[str, list[Any]] = {}
+    for sample in images:
+        value = by_sample.get(str(sample.sample_id))
+        if sample.patient_id is not None and value is not None:
+            grouped.setdefault(str(sample.patient_id), []).append(value)
+    return grouped
+
+
+def adopt_tiling_records(
+    resolution: FeatureCacheResolution,
+    tilings: Mapping[str, SampleTiling],
+    *,
+    include_retiled: bool = False,
+) -> TilingAdoption | None:
+    """Stamp the current tiling record on the samples of an entry that have a signature
+    and no record, where their features can be tied to it; None for an absent entry.
+
+    A sample is stamped when (1) where its sidecar records a tile count (a sample
+    recorded without tiles counts 0), the count equals its tiling's, and (2) its tiling's
+    artifacts are not newer than its features. A sample failing (1) is refused; one
+    failing (2) only is listed, and stamped with ``include_retiled``. An existing record
+    is never changed. Every stamp is written in one metadata update.
+    """
+    if resolution.tiling_records is None or not resolution.metadata_path.is_file():
+        return None
+    metadata = _load_metadata(resolution.metadata_path)
+    signatures = metadata.get("sample_identity_signature_by_id", {})
+    recorded = dict(metadata.get(TILING_RECORD_METADATA_KEY, {}))
+    empty = {str(key) for key in metadata.get("empty_sample_ids", [])}
+    count_field = _SIDECAR_TILE_COUNT.get(resolution.cache_kind)
+    stamped: list[str] = []
+    listed: list[str] = []
+    refused: list[str] = []
+    for cache_id in resolution.cache_ids:
+        record = resolution.tiling_records.get(cache_id)
+        key = resolution.identity_key(cache_id)
+        if record is None or key in recorded:
+            continue
+        if str(signatures.get(key)) != str(resolution.cache_stem_by_id[cache_id]):
+            continue  # not signed under its identity: extracted again anyway
+        tiling = tilings[cache_id]
+        payload = resolution.feature_path_for_id(cache_id)
+        if key in empty:
+            same_count, retiled = tiling.num_tiles == 0, False
+        elif not payload.is_file():
+            continue  # a miss: extracted again anyway
+        else:
+            same_count = _recorded_tile_count(payload, count_field) in (None, tiling.num_tiles)
+            artifact_times = [path.stat().st_mtime_ns for path in tiling.artifacts if path.is_file()]
+            retiled = max(artifact_times, default=0) > payload.stat().st_mtime_ns
+        if not same_count:
+            refused.append(cache_id)
+        elif retiled and not include_retiled:
+            listed.append(cache_id)
+        else:
+            stamped.append(cache_id)
+            recorded[key] = record
+    if stamped:
+        metadata[TILING_RECORD_METADATA_KEY] = recorded
+        _write_metadata(resolution.metadata_path, metadata)
+    return TilingAdoption(
+        kind=resolution.cache_kind,
+        cache_dir=resolution.cache_dir,
+        stamped=tuple(stamped),
+        listed=tuple(listed),
+        refused=tuple(refused),
+    )
+
+
+def _recorded_tile_count(payload: Path, field: str | None) -> int | None:
+    """The tile count the sidecar of ``payload`` records in ``field``, if any."""
+    sidecar = payload.with_name(f"{payload.stem}.meta.json")
+    if field is None or not sidecar.is_file():
+        return None
+    count = json.loads(sidecar.read_text(encoding="utf-8")).get(field)
+    return None if count is None else int(count)
 
 
 def checked_metadata(
@@ -147,9 +270,11 @@ def checked_metadata(
             },
         }
     raise CacheTilingMismatch(
-        f"{summary} Set cache.on_identity_mismatch: reextract to extract them again. Under "
-        "tiling.backend: auto, set an explicit tiling.backend to keep apart two environments "
-        "that share the cache."
+        f"{summary} Set cache.on_identity_mismatch: reextract to extract them again. An "
+        "entry written before feature entries recorded their tiling has no record: soma "
+        "adopt-tilings CONFIG (soma.extract.adopt_tilings) stamps the samples whose features "
+        "match their current tiling. Under tiling.backend: auto, set an explicit "
+        "tiling.backend to keep apart two environments that share the cache."
     )
 
 

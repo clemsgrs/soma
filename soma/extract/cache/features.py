@@ -656,6 +656,26 @@ def _resolve_cache(
         }
         payload_stem_by_id = identity_key_by_id
     manifest_path = cache_dir / MANIFEST_NAME
+    adopting = tiling is not None and tiling.adopting
+    if adopting and not metadata_path.is_file():
+        # Nothing to adopt, and adoption writes no entry.
+        return FeatureCacheResolution(
+            key=key,
+            cache_dir=cache_dir,
+            metadata_path=metadata_path,
+            manifest_path=manifest_path,
+            reused=False,
+            complete=False,
+            metadata={},
+            cache_kind=cache_kind,
+            features_dir=features_dir,
+            cache_ids=tuple(str(cache_id) for cache_id in cache_ids),
+            cache_stem_by_id={str(cache_id): str(stem) for cache_id, stem in cache_stem_by_id.items()},
+            validation=CacheValidationResult(complete=False, reason="no entry"),
+            payload_stem_by_id=payload_stem_by_id,
+            identity_key_by_id=identity_key_by_id,
+            tiling_records=tiling_records,
+        )
     cache_dir.mkdir(parents=True, exist_ok=True)
     features_dir.mkdir(parents=True, exist_ok=True)
     _emit_cache_resolve_log(
@@ -695,6 +715,11 @@ def _resolve_cache(
                 existing=existing,
                 check=feature_identity,
             )
+        if stale_reason is not None and adopting:
+            raise ValueError(
+                f"Feature cache at {cache_dir} cannot be reused ({stale_reason}), so there is "
+                "nothing to adopt: run the extraction to build it again."
+            )
         if stale_reason is not None:
             # No feature in the cache can be kept, whatever samples this run asks for:
             # delete it, and initialize it below like a cache that never existed.
@@ -703,7 +728,7 @@ def _resolve_cache(
             initial_reason = stale_reason
 
     if metadata_path.is_file():
-        if tiling is not None:
+        if tiling is not None and not adopting:
             existing = checked_metadata(
                 existing,
                 cache_dir=cache_dir,

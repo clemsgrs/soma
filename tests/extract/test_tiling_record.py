@@ -101,8 +101,30 @@ def _extract(
     0.5 µm/px, read with tifffile unless ``tiling_fields`` names other readers."""
     return soma.extract(
         images,
-        encoder=encoder,
-        extraction=extraction(
+        **_options(
+            root,
+            encoder=encoder,
+            on_identity_mismatch=on_identity_mismatch,
+            method=method,
+            tiling_fields=tiling_fields,
+            **fields,
+        ),
+    )
+
+
+def _options(
+    root: Path,
+    *,
+    encoder: str = "fake",
+    on_identity_mismatch: str = "error",
+    method: str = "precomputed_mask",
+    tiling_fields: dict | None = None,
+    **fields,
+) -> dict:
+    """The keywords of ``soma.extract`` that :func:`_extract` passes."""
+    return {
+        "encoder": encoder,
+        "extraction": extraction(
             0.5,
             32,
             method=method,
@@ -110,12 +132,18 @@ def _extract(
             tiling_fields=tiling_fields or TIFFFILE,
             **fields,
         ),
-        execution=ExecutionOptions(
+        "execution": ExecutionOptions(
             num_gpus=1, num_workers_per_gpu=0, num_preprocessing_workers=0, precision="fp32", batch_size=256
         ),
-        cache=CacheOptions(root_dir=root / "cache", on_identity_mismatch=on_identity_mismatch),
-        output_dir=root / "out",
-    )
+        "cache": CacheOptions(root_dir=root / "cache", on_identity_mismatch=on_identity_mismatch),
+        "output_dir": root / "out",
+    }
+
+
+def _adopt(images: ImageManifest, root: Path, *, include_retiled: bool = False, **options):
+    """``soma.extract.adopt_tilings`` with the keywords :func:`_extract` passes, by entry kind."""
+    adopted = soma.extract.adopt_tilings(images, **_options(root, **options), include_retiled=include_retiled)
+    return {entry.kind: entry for entry in adopted}
 
 
 def _retile(root: Path, images: ImageManifest, sample_id: str, *, rows: tuple[int, int]) -> None:
@@ -136,10 +164,10 @@ def _tile_origins(root: Path) -> dict[str, tuple[list[int], list[int]]]:
     return tiles
 
 
-def _as_written_before_tiling_records(root: Path, kind: str) -> None:
-    """Remove the tiling records of the ``kind`` entries under ``root``, as an entry
-    written before feature entries recorded them."""
-    for path in (root / "cache" / kind).glob(f"*/{CACHE_METADATA_NAME}"):
+def _as_written_before_tiling_records(root: Path) -> None:
+    """Remove the tiling records of the feature entries under ``root``, as entries written
+    before they recorded them."""
+    for path in (root / "cache").glob(f"*/*/{CACHE_METADATA_NAME}"):
         metadata = json.loads(path.read_text())
         metadata.pop(TILING_RECORD_METADATA_KEY, None)
         path.write_text(json.dumps(metadata))
@@ -263,13 +291,14 @@ def test_a_failed_reextraction_leaves_the_stale_samples_unsigned(tmp_path, slide
 def test_an_entry_written_before_tiling_records_is_refused(tmp_path, slides, kind):
     images = _cohort(tmp_path, slides, ["slide00", "slide01"])
     _extract(images, tmp_path, **KINDS[kind])
-    _as_written_before_tiling_records(tmp_path, kind)
+    _as_written_before_tiling_records(tmp_path)
 
     with pytest.raises(CacheTilingMismatch) as refused:
         _extract(images, tmp_path, **KINDS[kind])
 
     assert "2 samples" in str(refused.value)
     assert "no tiling record: slide00, slide01" in str(refused.value)
+    assert "soma adopt-tilings" in str(refused.value)
 
 
 def test_samples_with_supplied_coordinates_keep_reusing_their_entries(tmp_path, slides, encoded):
@@ -293,7 +322,7 @@ def test_samples_with_supplied_coordinates_keep_reusing_their_entries(tmp_path, 
     ]
     images = ImageManifest.from_frame(rows)
     _extract(images, tmp_path, method="otsu")
-    _as_written_before_tiling_records(tmp_path, "tile")
+    _as_written_before_tiling_records(tmp_path)
     encoded.clear()
 
     source = _extract(images, tmp_path, method="otsu")
@@ -370,3 +399,96 @@ def test_reextract_aggregates_the_stale_slides_and_patients_again(tmp_path, slid
     capsys.readouterr()
     _extract(images, tmp_path, encoder=encoder)  # every entry records the current tilings
     assert "✗ feature cache" not in capsys.readouterr().out
+
+
+#: Each encoder level with its extraction settings, and the entries it fills.
+ADOPTED = {
+    "tile": ("fake", {}, ["tile"]),
+    "hierarchical": ("fake", {"region_tile_multiple": 2}, ["hierarchical"]),
+    "slide": ("fake-slide", {}, ["slide", "tile"]),
+    "patient": (FAKE_PATIENT_ENCODER, {}, ["patient", "tile"]),
+}
+
+
+def _records(root: Path) -> dict[str, dict]:
+    """The tiling records of every feature entry under ``root``, by entry directory."""
+    return {
+        path.parent.name: json.loads(path.read_text()).get(TILING_RECORD_METADATA_KEY)
+        for path in (root / "cache").glob(f"*/*/{CACHE_METADATA_NAME}")
+        if path.parent.parent.name != "tiling"
+    }
+
+
+@pytest.mark.parametrize("level", ADOPTED)
+def test_adopt_tilings_stamps_entries_written_before_tiling_records(tmp_path, slides, encoded, level):
+    encoder, fields, kinds = ADOPTED[level]
+    images = _cohort(tmp_path, slides)
+    _extract(images, tmp_path, encoder=encoder, **fields)
+    _as_written_before_tiling_records(tmp_path)
+    encoded.clear()
+
+    adopted = _adopt(images, tmp_path, encoder=encoder, **fields)
+
+    assert encoded == []
+    assert sorted(adopted) == kinds
+    patients = sorted(slides["patient_id"].unique())
+    for kind, entry in adopted.items():
+        assert list(entry.stamped) == (patients if kind == "patient" else list(images.sample_ids))
+        assert (entry.listed, entry.refused) == ((), ())
+    _extract(images, tmp_path, encoder=encoder, **fields)  # not refused, nothing encoded
+    assert encoded == []
+
+
+def test_adopt_tilings_refuses_a_changed_tile_count_and_lists_samples_tiled_since(tmp_path, slides, encoded):
+    """Every slide is tiled again after its features were extracted: their artifacts are
+    newer than their features. slide01's tiling now has fewer tiles than its features."""
+    images = _cohort(tmp_path, slides)
+    _extract(images, tmp_path)
+    _as_written_before_tiling_records(tmp_path)
+    _retile(tmp_path, images, "slide01", rows=(0, SIDE // 2))
+    with pytest.raises(CacheTilingMismatch):
+        _extract(images, tmp_path)  # tiles the slides again, then refuses the entry
+    others = ["slide00", "slide02", "slide03"]
+
+    strict = _adopt(images, tmp_path)["tile"]
+    assert (strict.stamped, strict.listed, strict.refused) == ((), tuple(others), ("slide01",))
+    retiled = _adopt(images, tmp_path, include_retiled=True)["tile"]
+    assert (retiled.stamped, retiled.listed, retiled.refused) == (tuple(others), (), ("slide01",))
+
+    with pytest.raises(CacheTilingMismatch) as refused:
+        _extract(images, tmp_path)
+    assert "1 sample" in str(refused.value) and "no tiling record: slide01" in str(refused.value)
+    encoded.clear()
+    _extract(images, tmp_path, on_identity_mismatch="reextract")
+    assert sum(encoded) == len(_tile_origins(tmp_path)["slide01"][0])
+
+
+def test_adopt_tilings_refuses_a_tiling_cache_that_is_not_a_complete_hit(tmp_path, slides, encoded):
+    images = _cohort(tmp_path, slides, ["slide00", "slide01"])
+    _extract(images, tmp_path)
+    _as_written_before_tiling_records(tmp_path)
+    shutil.rmtree(tmp_path / "cache" / "tiling")
+    encoded.clear()
+
+    with pytest.raises(ValueError, match="tiling cache .* is not a complete hit"):
+        _adopt(images, tmp_path)
+
+    assert encoded == []
+    assert _tile_origins(tmp_path) == {}  # nothing was tiled
+    assert _records(tmp_path) == {key: None for key in _records(tmp_path)}
+
+
+def test_adopt_tilings_leaves_an_existing_record_unchanged(tmp_path, slides):
+    images = _cohort(tmp_path, slides, ["slide00", "slide01"])
+    _extract(images, tmp_path)
+    recorded = _records(tmp_path)
+    _retile(tmp_path, images, "slide01", rows=(0, SIDE // 2))
+    with pytest.raises(CacheTilingMismatch):
+        _extract(images, tmp_path)  # tiles the slides again, then refuses the entry
+
+    adopted = _adopt(images, tmp_path, include_retiled=True)["tile"]
+
+    assert (adopted.stamped, adopted.listed, adopted.refused) == ((), (), ())
+    assert _records(tmp_path) == recorded
+    with pytest.raises(CacheTilingMismatch, match="tile set changed: slide01"):
+        _extract(images, tmp_path)
