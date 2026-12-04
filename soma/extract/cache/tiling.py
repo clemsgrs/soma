@@ -84,7 +84,6 @@ def _canonical_artifact_destination(
     *,
     artifact_stem: str,
     column_name: str,
-    source_path: Path,
     artifacts_dir: Path,
     previews_dir: Path,
 ) -> Path:
@@ -96,9 +95,20 @@ def _canonical_artifact_destination(
         return artifacts_dir / f"{artifact_stem}.coordinates.npz"
     if column_name == "coordinates_meta_path":
         return artifacts_dir / f"{artifact_stem}.coordinates.meta.json"
-    suffix = "".join(source_path.suffixes)
-    stem = f"{artifact_stem}.{column_name.removesuffix('_path')}"
-    return artifacts_dir / f"{stem}{suffix}"
+    if column_name == "tiles_tar_path":
+        # Fixed, so a reused archive maps onto itself. hs2p writes ``<sample_id>.tiles.tar``,
+        # and entries cached before already hold it under this name.
+        return artifacts_dir / f"{artifact_stem}.tiles_tar.tiles.tar"
+    raise ValueError(f"no cached artifact name for column {column_name!r}")
+
+
+def _is_same_file(source: Path, destination: Path) -> bool:
+    """Whether ``source`` already is ``destination``, through a symlink or a relative path
+    too: a resumed run lists the cached artifacts it reused, in place."""
+    try:
+        return source.samefile(destination)
+    except FileNotFoundError:
+        return False
 
 
 def _clear_directory_for_stub(tiling_dir: Path) -> None:
@@ -411,12 +421,12 @@ def write_tiling_cache_payload(
             destination = _canonical_artifact_destination(
                 artifact_stem=sample_cache_stem,
                 column_name=column_name,
-                source_path=source_path,
                 artifacts_dir=cache_resolution.artifacts_dir,
                 previews_dir=cache_resolution.previews_dir,
             )
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source_path, destination)
+            if not _is_same_file(source_path, destination):
+                shutil.copyfile(source_path, destination)
             rewritten[column_name] = str(destination.resolve())
         rows_by_stem[sample_cache_stem] = rewritten
 
