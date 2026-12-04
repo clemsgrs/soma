@@ -82,7 +82,10 @@ class TilingAdoption:
     is newer than their features, or, in a slide or patient entry, they were built from
     tile features that were listed: they are stamped only with ``include_retiled``.
     ``refused`` have features computed from another number of tiles, or, in a slide or
-    patient entry, built from tile features that were refused: they are never stamped.
+    patient entry, built from tile features that were refused or are stale: they are never
+    stamped. ``stale`` are not among them: they have a signature and a record that differs
+    from their current tiling. Their record is left as it is (a run refuses them), and a
+    slide or patient built from them is refused.
     """
 
     kind: str
@@ -90,6 +93,7 @@ class TilingAdoption:
     stamped: tuple[str, ...]
     listed: tuple[str, ...]
     refused: tuple[str, ...]
+    stale: tuple[str, ...]
 
 
 #: The sidecar field that holds the number of tiles a sample's features were computed
@@ -175,9 +179,10 @@ def adopt_tiling_records(
     recorded without tiles counts 0), the count equals its tiling's, and (2) its tiling's
     artifacts are not newer than its features. A sample failing (1) is refused, and so is
     a slide or patient of ``tiles_refused``: its embedding was built from tile features
-    the tile entry refused. A sample failing (2) only is listed, and so is a slide or
-    patient of ``tiles_listed`` (built from tile features the tile entry listed); both
-    are stamped with ``include_retiled``. An existing record is never changed. Every
+    the tile entry refused, or found stale. A sample failing (2) only is listed, and so is
+    a slide or patient of ``tiles_listed`` (built from tile features the tile entry
+    listed); both are stamped with ``include_retiled``. A signed sample whose record
+    differs from its current tiling is stale. An existing record is never changed. Every
     stamp is written in one metadata update.
     """
     if resolution.tiling_records is None or not resolution.metadata_path.is_file():
@@ -190,19 +195,27 @@ def adopt_tiling_records(
     stamped: list[str] = []
     listed: list[str] = []
     refused: list[str] = []
+    stale: list[str] = []
     for cache_id in resolution.cache_ids:
         record = resolution.tiling_records.get(cache_id)
-        key = resolution.identity_key(cache_id)
-        if record is None or key in recorded:
+        if record is None:
             continue
-        if str(signatures.get(key)) != str(resolution.cache_stem_by_id[cache_id]):
+        key = resolution.identity_key(cache_id)
+        signed = str(signatures.get(key)) == str(resolution.cache_stem_by_id[cache_id])
+        if key in recorded:
+            if signed and recorded[key] != record:
+                stale.append(cache_id)
+            continue
+        if not signed:
             continue  # not signed under its identity: extracted again anyway
         tiling = tilings[cache_id]
         payload = resolution.feature_path_for_id(cache_id)
         if key in empty:
             same_count, retiled = tiling.num_tiles == 0, False
         elif not payload.is_file():
-            continue  # a miss: extracted again anyway
+            # Nothing to check: left without a record, so a run refuses it, and
+            # reextract builds it again.
+            continue
         else:
             same_count = _recorded_tile_count(payload, count_field) in (None, tiling.num_tiles)
             artifact_times = [path.stat().st_mtime_ns for path in tiling.artifacts if path.is_file()]
@@ -223,6 +236,7 @@ def adopt_tiling_records(
         stamped=tuple(stamped),
         listed=tuple(listed),
         refused=tuple(refused),
+        stale=tuple(stale),
     )
 
 

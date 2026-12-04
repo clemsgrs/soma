@@ -1557,7 +1557,10 @@ def _cmd_adopt_tilings(args: argparse.Namespace) -> int:
                 f"stamps them): {_some(entry.listed)}"
             )
         if entry.refused:
-            print(f"  refused (their features have another number of tiles): {_some(entry.refused)}")
+            print(
+                "  refused (their features, or the tile features they were built from, do not "
+                f"match the current tiling): {_some(entry.refused)}"
+            )
     return 0
 
 

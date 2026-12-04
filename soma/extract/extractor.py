@@ -353,8 +353,8 @@ class _PooledFeatureExtractor:
             )
             for loaded in loaded_tilings
         }
-        # The tile entry comes first; a slide or patient built from its refused samples is
-        # refused, and one built from its listed samples is listed.
+        # The tile entry comes first; a slide or patient built from its refused or stale
+        # samples is refused, and one built from its listed samples is listed.
         refused: Sequence[str] = ()
         listed: Sequence[str] = ()
         for resolution in resolutions:
@@ -368,7 +368,7 @@ class _PooledFeatureExtractor:
             )
             if adopted is not None:
                 self._adoption.entries.append(adopted)
-                refused, listed = adopted.refused, adopted.listed
+                refused, listed = adopted.refused + adopted.stale, adopted.listed
 
     def _resolved_preprocessing(self) -> PreprocessingConfig:
         encoder_info = encoder_registry.info(self._encoder.name)

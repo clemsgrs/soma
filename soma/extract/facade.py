@@ -158,7 +158,8 @@ def adopt_tilings(
 
     Returns:
         One :class:`~soma.extract.TilingAdoption` per feature entry of the extraction
-        that exists: the samples it stamped, listed and refused.
+        that exists: the samples it stamped, listed and refused, and the samples that
+        already record another tiling.
     """
     return _Extraction(
         images,

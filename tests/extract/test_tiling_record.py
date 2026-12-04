@@ -165,10 +165,12 @@ def _tile_origins(root: Path) -> dict[str, tuple[list[int], list[int]]]:
     return tiles
 
 
-def _as_written_before_tiling_records(root: Path) -> None:
-    """Remove the tiling records of the feature entries under ``root``, as entries written
-    before they recorded them."""
+def _as_written_before_tiling_records(root: Path, *, kind: str | None = None) -> None:
+    """Remove the tiling records of the feature entries under ``root`` (only of the
+    entries of ``kind``, if given), as entries written before they recorded them."""
     for path in (root / "cache").glob(f"*/*/{CACHE_METADATA_NAME}"):
+        if kind is not None and not (path.parent / f"{kind}_embeddings").is_dir():
+            continue
         metadata = json.loads(path.read_text())
         metadata.pop(TILING_RECORD_METADATA_KEY, None)
         path.write_text(json.dumps(metadata))
@@ -494,6 +496,38 @@ def test_adopt_tilings_refuses_a_slide_or_patient_built_from_refused_tile_featur
     assert (entry.stamped, entry.listed, entry.refused) == (stamped, (), (refused_id,))
     records = json.loads((entry.cache_dir / CACHE_METADATA_NAME).read_text())[TILING_RECORD_METADATA_KEY]
     assert sorted(records) == sorted(stamped)
+
+
+@pytest.mark.parametrize("encoder", ["fake-slide", FAKE_PATIENT_ENCODER])
+def test_adopt_tilings_refuses_a_slide_or_patient_built_from_tile_features_of_another_tiling(
+    tmp_path, slides, encoder
+):
+    """Only the slide or patient entry has no tiling record. slide01 is then tiled again:
+    its tile sample keeps its record, of the old tiling, so adoption leaves it as it is.
+    The slide or patient embedding built from those tile features is refused, even with
+    ``include_retiled``: stamped, it would stay a hit when ``reextract`` extracts the tile
+    features again."""
+    images = _cohort(tmp_path, slides)
+    _extract(images, tmp_path, encoder=encoder)
+    kind = "slide" if encoder == "fake-slide" else "patient"
+    _as_written_before_tiling_records(tmp_path, kind=kind)
+    tile_records = _records(tmp_path)
+    _retile(tmp_path, images, "slide01", rows=(0, SIDE // 2))
+    with pytest.raises(CacheTilingMismatch):
+        _extract(images, tmp_path, encoder=encoder)  # tiles the slides again, then refuses the entry
+    ids = list(images.sample_ids) if kind == "slide" else sorted(slides["patient_id"].unique())
+    refused_id = "slide01" if kind == "slide" else _patient_of(slides, "slide01")
+
+    adopted = _adopt(images, tmp_path, encoder=encoder, include_retiled=True)
+
+    tile = adopted["tile"]
+    assert (tile.stamped, tile.listed, tile.refused, tile.stale) == ((), (), (), ("slide01",))
+    entry = adopted[kind]
+    stamped = tuple(cache_id for cache_id in ids if cache_id != refused_id)
+    assert (entry.stamped, entry.listed, entry.refused) == (stamped, (), (refused_id,))
+    records = _records(tmp_path)
+    assert sorted(records.pop(entry.cache_dir.name)) == sorted(stamped)
+    assert records == {key: value for key, value in tile_records.items() if key != entry.cache_dir.name}
 
 
 @pytest.mark.parametrize("encoder", ["fake-slide", FAKE_PATIENT_ENCODER])
