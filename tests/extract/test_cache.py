@@ -607,8 +607,9 @@ def test_write_tiling_cache_payload_leaves_the_cached_artifacts_a_resumed_run_re
 
 
 def test_write_tiling_cache_payload_keeps_a_reused_tile_archive_under_its_cached_name(tmp_path: Path):
-    """A resumed run lists the tile archive it reused at its place in the cache: the archive
-    is not copied to a new name, and its row still names it."""
+    """A resumed run lists the tile archive it reused at its place in the cache, under the
+    name entries already hold: the archive is not copied to a new name, and its row still
+    names it."""
     dataset = _make_dataset(tmp_path, rows=[{"sample_id": "s1", "image_path": "/slides/s1.svs", "label": "tumor"}])
     resolution = resolve_tiling_cache(
         cache_root=tmp_path / "tiling_cache",
@@ -619,7 +620,7 @@ def test_write_tiling_cache_payload_keeps_a_reused_tile_archive_under_its_cached
     resolution.artifacts_dir.mkdir(parents=True, exist_ok=True)
     coordinates_npz = resolution.artifacts_dir / f"{stem}.coordinates.npz"
     coordinates_meta = resolution.artifacts_dir / f"{stem}.coordinates.meta.json"
-    archive = resolution.artifacts_dir / f"{stem}.tiles_tar.tar"
+    archive = resolution.artifacts_dir / f"{stem}.tiles_tar.tiles.tar"
     coordinates_npz.write_bytes(b"npz")
     coordinates_meta.write_text("{}", encoding="utf-8")
     archive.write_bytes(b"tar")
@@ -639,6 +640,38 @@ def test_write_tiling_cache_payload_keeps_a_reused_tile_archive_under_its_cached
     assert recorded.loc[0, "tiles_tar_path"] == str(archive.resolve())
     assert archive.stat().st_mtime_ns == stamp_ns
     assert list(resolution.artifacts_dir.glob("*.tar")) == [archive]
+
+
+def test_write_tiling_cache_payload_caches_a_fresh_tile_archive_under_the_name_a_reused_one_has(tmp_path: Path):
+    """hs2p writes a slide's tile archive as ``tiles/<sample_id>.tiles.tar``: the cache
+    stores it under the name a resumed run then lists, so a resume reuses it in place."""
+    dataset = _make_dataset(tmp_path, rows=[{"sample_id": "s1", "image_path": "/slides/s1.svs", "label": "tumor"}])
+    resolution = resolve_tiling_cache(
+        cache_root=tmp_path / "tiling_cache",
+        images=dataset,
+        preprocessing=extraction(0.5, 224),
+    )
+    stem = resolution.cache_stem_by_id["s1"]
+    live_dir = tmp_path / "live"
+    (live_dir / "tiles").mkdir(parents=True)
+    coordinates_npz = live_dir / "s1.coordinates.npz"
+    coordinates_meta = live_dir / "s1.coordinates.meta.json"
+    fresh_archive = live_dir / "tiles" / "s1.tiles.tar"
+    coordinates_npz.write_bytes(b"npz")
+    coordinates_meta.write_text("{}", encoding="utf-8")
+    fresh_archive.write_bytes(b"tar")
+    (live_dir / "process_list.csv").write_text(
+        "sample_id,image_path,mask_path,requested_backend,backend,tiling_status,num_tiles,coordinates_npz_path,coordinates_meta_path,tiles_tar_path,mask_preview_path,tiling_preview_path,annotation,error,traceback\n"
+        f"s1,/slides/s1.svs,,openslide,openslide,success,1,{coordinates_npz},{coordinates_meta},{fresh_archive},,,,,\n",
+        encoding="utf-8",
+    )
+
+    write_tiling_cache_payload(live_dir=live_dir, cache_resolution=resolution)
+
+    archive = resolution.artifacts_dir / f"{stem}.tiles_tar.tiles.tar"
+    recorded = pd.read_csv(resolution.process_list_path)
+    assert recorded.loc[0, "tiles_tar_path"] == str(archive.resolve())
+    assert archive.read_bytes() == b"tar"
 
 
 def test_write_feature_payload_writes_tensor_directly_to_features_dir(tmp_path: Path):

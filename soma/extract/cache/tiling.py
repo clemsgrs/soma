@@ -96,7 +96,9 @@ def _canonical_artifact_destination(
     if column_name == "coordinates_meta_path":
         return artifacts_dir / f"{artifact_stem}.coordinates.meta.json"
     if column_name == "tiles_tar_path":
-        return artifacts_dir / f"{artifact_stem}.tiles_tar.tar"
+        # Fixed, so a reused archive maps onto itself. hs2p writes ``<sample_id>.tiles.tar``,
+        # and entries cached before already hold it under this name.
+        return artifacts_dir / f"{artifact_stem}.tiles_tar.tiles.tar"
     raise ValueError(f"no cached artifact name for column {column_name!r}")
 
 

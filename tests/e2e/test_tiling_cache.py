@@ -67,12 +67,19 @@ def _cached_coordinates(cache_root: Path) -> int:
     return len(list((cache_root / "tiling").glob("*/artifacts/*.coordinates.npz")))
 
 
+def _cached_process_list(cache_root: Path) -> Path:
+    """The process list of the one tiling cache entry: a miss writes it, a hit only reads it."""
+    (process_list,) = (cache_root / "tiling").glob("*/process_list.csv")
+    return process_list
+
+
 def test_a_resumed_extraction_tiles_only_the_added_slide(
     tmp_path, encoder_name, encoded_images, opened_files, new_artifact
 ):
     """Three slides, then the same three and one more with ``resume`` on, then all four
     again. The second run reuses the cached tilings in place: it reads only the added slide
-    and rewrites no cached file. The third run is a full cache hit."""
+    and rewrites no cached file. The third run is a full cache hit: it leaves the cache
+    entry's process list as it was."""
     artifact = new_artifact("tiling_cache_resume_added_slide")
     first, images = _cohort(tmp_path)
     (added,) = sorted(set(images.sample_ids) - set(first.sample_ids))
@@ -92,11 +99,16 @@ def test_a_resumed_extraction_tiles_only_the_added_slide(
     artifact.check_equal("added/cached_files_rewritten", rewritten, [])
     artifact.facts["cached_files_of_the_first_run"] = len(cached)
 
+    # With resume on, a miss reads no slide either (hs2p resumes all four rows), so only
+    # an untouched cache process list tells a hit apart.
+    process_list = _cached_process_list(cache_root)
+    os.utime(process_list, ns=(STAMP_NS, STAMP_NS))
     opened_files.clear()
     encoded_images.clear()
     _extract(images, tmp_path, encoder_name, resume=True)
     artifact.check_equal("warm/slides_read", _slides_read(opened_files, images), [])
     artifact.check_equal("warm/tiles_encoded", sum(encoded_images), 0)
+    artifact.check_equal("warm/cache_entry_rewritten", process_list.stat().st_mtime_ns != STAMP_NS, False)
     artifact.assert_passed()
 
 
