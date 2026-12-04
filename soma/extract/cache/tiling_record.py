@@ -16,7 +16,9 @@ So each sample of a tile, hierarchical, slide or patient entry records its tilin
 
 A sample whose record differs from its current tiling, or that has a signature and no
 record, is stale. Samples with supplied coordinates record nothing: the artifact is
-hashed into their identity.
+hashed into their identity. An entry written before entries recorded their tiling is
+adopted only by an explicit command (:func:`adopt_tiling_records`, which
+``soma.extract.adopt_tilings`` runs), never at runtime (ADR 0031).
 """
 
 from __future__ import annotations

@@ -79,6 +79,14 @@ without a source extracts through it too. It is also the namespace of
 .. autoclass:: soma.extract.RoiSet
    :members: children, label_maps, pixels, subset
 
+Each feature entry records the tiling its features came from (see
+:ref:`tiling-record`). :func:`soma.extract.adopt_tilings` takes the same arguments
+and ties the entries that have no record to the current tiling.
+
+.. autofunction:: soma.extract.adopt_tilings
+
+.. autoclass:: soma.extract.TilingAdoption
+
 The source can be reused across experiments as long as the upstream dataset,
 preprocessing, and encoder settings do not change; :doc:`caching` gives the
 rules.
