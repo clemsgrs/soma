@@ -1075,14 +1075,36 @@ were not measured.
 
 **Probability maps** (``predict.probabilities``). Each probability map is a
 full-size map of its own. hs2p's writer holds the map's 2× level in memory,
-about 0.3 of the raw map, so each class written adds that much to the peak
-memory: about 1.2 GiB per class on the slide above, and about 6 GiB per class
-on the largest slide. Each map also adds one writer pass over the whole map.
-For the label map alone, writing took 1% of the time on the slide above and
-23% on the largest slide. Probability maps compress much less well than label
-maps, which are about 80 times smaller than the raw map. These are estimates
-from the label maps' numbers. To save memory and time, list only the classes
-you need.
+about 0.3 of the raw map, so each class written raises the peak memory. Each
+map also adds one writer pass over the whole map. On the two slides above, with
+``num_workers: 8``, without probability maps and then with all 4 classes:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 35 35
+
+   * - Without → with
+     - The slide above
+     - The largest slide
+   * - Peak memory, main process
+     - 3.4 GiB → 7.0 GiB (+0.9 GiB per class)
+     - 7.2 GiB → 26.6 GiB (+4.9 GiB per class)
+   * - Wall time
+     - +2%
+     - +39%
+   * - Label map file
+     - 53 MB
+     - 181 MB
+   * - Probability map files
+     - 142 to 655 MB each, 1.68 GB together
+     - 203 to 316 MB each, 1.03 GB together
+
+The label map is the same, byte for byte, with or without probability maps.
+The time cost is high on the largest slide because the writer passes run over
+the whole map, while few tiles are predicted. Probability maps compress much
+less well than label maps. On the slide above, they are about 6 to 30 times
+smaller than the raw map, against about 80 times for the label map. To save
+memory and time, list only the classes you need.
 
 **Averaging** (``stitch: average``) also holds, for each map, float32 sums over
 one tile's height of rows and the map's whole width, one plane per class:
