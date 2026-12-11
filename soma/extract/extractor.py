@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import functools
 import itertools
 import json
 import os
@@ -28,6 +29,7 @@ import slide2vec.progress as slide2vec_progress
 from soma.extract.cache import (
     FeatureCacheResolution,
     FeatureIdentityCheck,
+    TilingCacheResolution,
     TilingCheck,
     tiling_record,
     recorded_identity,
@@ -51,6 +53,7 @@ from soma.extract.cache import (
     write_tiling_cache_stub,
 )
 from soma.extract import progress
+from soma.extract.cache.lock import entry_lock
 from soma.extract.cache.options import CacheOptions
 from soma.extract.cache.tiling_record import (
     SampleTiling,
@@ -289,6 +292,28 @@ def _report_checked(
     return embedded == pending
 
 
+def _resolve_or_populate(
+    resolve: Callable[..., FeatureCacheResolution],
+    populate: Callable[[FeatureCacheResolution], None],
+) -> tuple[FeatureCacheResolution, bool]:
+    """Check the entry ``resolve`` resolves; when it lacks samples, write them under its
+    lock (ADR 0032). Return its resolution, and whether ``populate`` ran.
+
+    The check takes no lock, so a hit never waits. Otherwise the entry is resolved again
+    under its lock, which waits for a launch writing it: a hit then, or ``populate`` the
+    resolution and resolve the entry once more.
+    """
+    cache_resolution = resolve(check_only=True)
+    if cache_resolution.complete:
+        return cache_resolution, False
+    with entry_lock(cache_resolution.cache_dir, kind=cache_resolution.cache_kind):
+        cache_resolution = resolve()
+        if cache_resolution.complete:
+            return cache_resolution, False
+        populate(cache_resolution)
+        return resolve(complete_state="populated"), True
+
+
 @dataclass
 class _Adoption:
     """The state of an adopt_tilings run: its option, and what it did to each entry."""
@@ -359,13 +384,16 @@ class _PooledFeatureExtractor:
         listed: Sequence[str] = ()
         for resolution in resolutions:
             patient = resolution.cache_kind == "patient"
-            adopted = adopt_tiling_records(
-                resolution,
-                patient_tilings(self._images, tilings) if patient else tilings,
-                include_retiled=self._adoption.include_retiled,
-                tiles_refused=patient_ids(self._images, refused) if patient else refused,
-                tiles_listed=patient_ids(self._images, listed) if patient else listed,
-            )
+            # Stamping writes the entry: under its lock, unless there is no entry.
+            exists = resolution.metadata_path.is_file()
+            with entry_lock(resolution.cache_dir, kind=resolution.cache_kind) if exists else contextlib.nullcontext():
+                adopted = adopt_tiling_records(
+                    resolution,
+                    patient_tilings(self._images, tilings) if patient else tilings,
+                    include_retiled=self._adoption.include_retiled,
+                    tiles_refused=patient_ids(self._images, refused) if patient else refused,
+                    tiles_listed=patient_ids(self._images, listed) if patient else listed,
+                )
             if adopted is not None:
                 self._adoption.entries.append(adopted)
                 refused, listed = adopted.refused + adopted.stale, adopted.listed
@@ -466,14 +494,16 @@ class _PooledFeatureExtractor:
             tiling_dir=tiling_dir,
             output_root=self._output_root,
         )
-        cache_resolution = resolve_tiling_cache(
+        resolve = functools.partial(
+            resolve_tiling_cache,
             cache_root=cache_root,
             images=self._images,
             preprocessing=cfg,
             encoder_name=self._encoder.name,
             requested_preprocessing=_jsonable(self._preprocessing),
-            num_probe_workers=self._execution.resolved_num_preprocessing_workers(),
         )
+        num_probe_workers = self._execution.resolved_num_preprocessing_workers()
+        cache_resolution = resolve(num_probe_workers=num_probe_workers, check_only=True)
         if cache_resolution.complete:
             write_tiling_cache_stub(tiling_dir, cache_resolution=cache_resolution)
             return
@@ -483,7 +513,23 @@ class _PooledFeatureExtractor:
                 f"({cache_resolution.reason}), and adopting tilings never tiles: run the "
                 "extraction instead."
             )
+        with entry_lock(cache_resolution.cache_dir, kind="tiling"):
+            cache_resolution = resolve(num_probe_workers=num_probe_workers)
+            if cache_resolution.complete:
+                write_tiling_cache_stub(tiling_dir, cache_resolution=cache_resolution)
+                return
+            self._tile_into_cache(cfg, tiling_dir, cache_resolution, resolve)
 
+    def _tile_into_cache(
+        self,
+        cfg: PreprocessingConfig,
+        tiling_dir: Path,
+        cache_resolution: TilingCacheResolution,
+        resolve: Callable[..., TilingCacheResolution],
+    ) -> None:
+        """Tile the slides into ``tiling_dir``, then publish them in the tiling entry of
+        ``cache_resolution``, whose lock the caller holds."""
+        process_list_path = tiling_dir / "process_list.csv"
         preprocessing = cfg
         execution = execution_options(
             self._execution,
@@ -509,15 +555,7 @@ class _PooledFeatureExtractor:
                 live_dir=tiling_dir,
                 cache_resolution=cache_resolution,
             )
-            refreshed = resolve_tiling_cache(
-                cache_root=cache_root,
-                images=self._images,
-                preprocessing=cfg,
-                encoder_name=self._encoder.name,
-                requested_preprocessing=_jsonable(self._preprocessing),
-                complete_state="populated",
-                check_backends=False,
-            )
+            refreshed = resolve(complete_state="populated", check_backends=False)
             if refreshed.complete:
                 write_tiling_cache_stub(tiling_dir, cache_resolution=refreshed)
 
@@ -1121,7 +1159,8 @@ class _PooledFeatureExtractor:
             output_variant=resolved_output_variant,
             preprocessing=preprocessing,
         )
-        cache_resolution = resolve_tile_cache(
+        resolve = functools.partial(
+            resolve_tile_cache,
             cache_root=cache_root,
             images=self._images,
             tile_encoder_name=self._encoder.name,
@@ -1139,47 +1178,29 @@ class _PooledFeatureExtractor:
             tiling=tiling,
         )
         if self._adoption is not None:
-            self._adopt(loaded_tilings, cache_resolution)
+            self._adopt(loaded_tilings, resolve())
             return None
-        self._write_cache_marker(feature_dir, cache_resolution=cache_resolution)
-        if cache_resolution.complete:
-            _report_checked(loaded_tilings, pending=())
-            self._write_cached_process_list(feature_dir, cache_resolution=cache_resolution)
-            self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=cache_resolution)
-            return CachedSetSource(feature_dir)
 
-        if progress.reporting_active():
-            _report_checked(loaded_tilings, pending=cache_resolution.missing_sample_ids())
-        self._populate_tile_cache(
-            cache_resolution=cache_resolution,
-            loaded_tilings=loaded_tilings,
-            prepared_tilings=prepared_tilings,
-            tiling_dir=tiling_dir,
-            preprocessing=preprocessing,
-            encoder_name=self._encoder.name,
-            output_variant=resolved_output_variant,
-            num_gpus=num_gpus,
-        )
-        refreshed = resolve_tile_cache(
-            cache_root=cache_root,
-            images=self._images,
-            tile_encoder_name=self._encoder.name,
-            preprocessing=resolved_preprocessing,
-            execution=self._execution,
-            output_variant=resolved_output_variant,
-            dtype=self._resolved_dtype(),
-            backend_provenance=backend_provenance,
-            complete_state="populated",
-            validate_payloads=self._cache.validate_payloads,
-            extraction_geometry=self._extraction_geometry(
-                resolved_preprocessing=resolved_preprocessing,
+        def populate(cache_resolution: FeatureCacheResolution) -> None:
+            if progress.reporting_active():
+                _report_checked(loaded_tilings, pending=cache_resolution.missing_sample_ids())
+            self._populate_tile_cache(
+                cache_resolution=cache_resolution,
                 loaded_tilings=loaded_tilings,
-            ),
-            feature_identity=feature_identity,
-            tiling=tiling,
-        )
-        self._write_cached_process_list(feature_dir, cache_resolution=refreshed)
-        self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=refreshed)
+                prepared_tilings=prepared_tilings,
+                tiling_dir=tiling_dir,
+                preprocessing=preprocessing,
+                encoder_name=self._encoder.name,
+                output_variant=resolved_output_variant,
+                num_gpus=num_gpus,
+            )
+
+        cache_resolution, populated = _resolve_or_populate(resolve, populate)
+        if not populated:
+            _report_checked(loaded_tilings, pending=())
+        self._write_cache_marker(feature_dir, cache_resolution=cache_resolution)
+        self._write_cached_process_list(feature_dir, cache_resolution=cache_resolution)
+        self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=cache_resolution)
         return CachedSetSource(feature_dir)
 
     def _extract_hierarchical_cached(
@@ -1202,7 +1223,8 @@ class _PooledFeatureExtractor:
             output_variant=resolved_output_variant,
             preprocessing=preprocessing,
         )
-        cache_resolution = resolve_hierarchical_cache(
+        resolve = functools.partial(
+            resolve_hierarchical_cache,
             cache_root=cache_root,
             images=self._images,
             tile_encoder_name=self._encoder.name,
@@ -1220,51 +1242,33 @@ class _PooledFeatureExtractor:
             tiling=tiling,
         )
         if self._adoption is not None:
-            self._adopt(loaded_tilings, cache_resolution)
+            self._adopt(loaded_tilings, resolve())
             return None
-        self._write_cache_marker(feature_dir, cache_resolution=cache_resolution)
-        if cache_resolution.complete:
-            _report_checked(loaded_tilings, pending=())
-            self._write_cached_process_list(feature_dir, cache_resolution=cache_resolution)
-            self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=cache_resolution)
-            return CachedSetSource(feature_dir)
 
-        if progress.reporting_active():
-            _report_checked(
-                loaded_tilings,
-                pending=cache_resolution.missing_sample_ids(),
-                tiles_per_tile=_tiles_per_tile(preprocessing),
-            )
-        self._populate_hierarchical_cache(
-            cache_resolution=cache_resolution,
-            loaded_tilings=loaded_tilings,
-            prepared_tilings=prepared_tilings,
-            tiling_dir=tiling_dir,
-            preprocessing=preprocessing,
-            encoder_name=self._encoder.name,
-            output_variant=resolved_output_variant,
-            num_gpus=num_gpus,
-        )
-        refreshed = resolve_hierarchical_cache(
-            cache_root=cache_root,
-            images=self._images,
-            tile_encoder_name=self._encoder.name,
-            preprocessing=resolved_preprocessing,
-            execution=self._execution,
-            output_variant=resolved_output_variant,
-            dtype=self._resolved_dtype(),
-            backend_provenance=backend_provenance,
-            complete_state="populated",
-            validate_payloads=self._cache.validate_payloads,
-            extraction_geometry=self._extraction_geometry(
-                resolved_preprocessing=resolved_preprocessing,
+        def populate(cache_resolution: FeatureCacheResolution) -> None:
+            if progress.reporting_active():
+                _report_checked(
+                    loaded_tilings,
+                    pending=cache_resolution.missing_sample_ids(),
+                    tiles_per_tile=_tiles_per_tile(preprocessing),
+                )
+            self._populate_hierarchical_cache(
+                cache_resolution=cache_resolution,
                 loaded_tilings=loaded_tilings,
-            ),
-            feature_identity=feature_identity,
-            tiling=tiling,
-        )
-        self._write_cached_process_list(feature_dir, cache_resolution=refreshed)
-        self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=refreshed)
+                prepared_tilings=prepared_tilings,
+                tiling_dir=tiling_dir,
+                preprocessing=preprocessing,
+                encoder_name=self._encoder.name,
+                output_variant=resolved_output_variant,
+                num_gpus=num_gpus,
+            )
+
+        cache_resolution, populated = _resolve_or_populate(resolve, populate)
+        if not populated:
+            _report_checked(loaded_tilings, pending=())
+        self._write_cache_marker(feature_dir, cache_resolution=cache_resolution)
+        self._write_cached_process_list(feature_dir, cache_resolution=cache_resolution)
+        self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=cache_resolution)
         return CachedSetSource(feature_dir)
 
     def _extract_slide_cached(
@@ -1301,7 +1305,8 @@ class _PooledFeatureExtractor:
             output_variant=runtime_output_variant,
             preprocessing=preprocessing,
         )
-        tile_cache = resolve_tile_cache(
+        tile_resolve = functools.partial(
+            resolve_tile_cache,
             cache_root=cache_root,
             images=self._images,
             tile_encoder_name=tile_encoder_name,
@@ -1314,7 +1319,8 @@ class _PooledFeatureExtractor:
             feature_identity=tile_identity,
             tiling=tiling,
         )
-        slide_cache = resolve_slide_cache(
+        slide_resolve = functools.partial(
+            resolve_slide_cache,
             cache_root=cache_root,
             images=self._images,
             slide_encoder_name=self._encoder.name,
@@ -1331,14 +1337,67 @@ class _PooledFeatureExtractor:
             tiling=tiling,
         )
         if self._adoption is not None:
-            self._adopt(loaded_tilings, tile_cache, slide_cache)
+            self._adopt(loaded_tilings, tile_resolve(), slide_resolve())
             return None
-        self._write_cache_marker(feature_dir, cache_resolution=slide_cache)
-        if tile_cache.complete and slide_cache.complete:
-            _report_checked(loaded_tilings, pending=())
-            self._write_cached_process_list(feature_dir, cache_resolution=slide_cache)
-            self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=slide_cache)
-            return CachedSetSource(feature_dir)
+        tile_cache, slide_cache = tile_resolve(check_only=True), slide_resolve(check_only=True)
+        if not (tile_cache.complete and slide_cache.complete):
+            with self._locked_with_tiles(slide_cache, tile_cache):
+                tile_cache, slide_cache = tile_resolve(), slide_resolve()
+                if not (tile_cache.complete and slide_cache.complete):
+                    slide_cache = self._fill_slide_cache(
+                        tile_cache,
+                        slide_cache,
+                        tile_resolve=tile_resolve,
+                        slide_resolve=slide_resolve,
+                        loaded_tilings=loaded_tilings,
+                        prepared_tilings=prepared_tilings,
+                        tiling_dir=tiling_dir,
+                        preprocessing=preprocessing,
+                        tile_encoder_name=tile_encoder_name,
+                        tile_output_variant=tile_output_variant,
+                        runtime_output_variant=runtime_output_variant,
+                        num_gpus=num_gpus,
+                    )
+                    return self._serve_from_cache(feature_dir, slide_cache)
+        _report_checked(loaded_tilings, pending=())
+        return self._serve_from_cache(feature_dir, slide_cache)
+
+    @contextlib.contextmanager
+    def _locked_with_tiles(
+        self, cache_resolution: FeatureCacheResolution, tile_cache: FeatureCacheResolution
+    ) -> Iterator[None]:
+        """Hold the lock of a slide or patient entry, then of the tile entry it is
+        aggregated from: filling it writes to both (ADR 0032). No launch takes them in the
+        other order."""
+        with entry_lock(cache_resolution.cache_dir, kind=cache_resolution.cache_kind):
+            with entry_lock(tile_cache.cache_dir, kind=tile_cache.cache_kind):
+                yield
+
+    def _serve_from_cache(self, feature_dir: Path, cache_resolution: FeatureCacheResolution) -> CachedSetSource:
+        """Point the run's ``feature_dir`` at the cache entry of ``cache_resolution``."""
+        self._write_cache_marker(feature_dir, cache_resolution=cache_resolution)
+        self._write_cached_process_list(feature_dir, cache_resolution=cache_resolution)
+        self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=cache_resolution)
+        return CachedSetSource(feature_dir)
+
+    def _fill_slide_cache(
+        self,
+        tile_cache: FeatureCacheResolution,
+        slide_cache: FeatureCacheResolution,
+        *,
+        tile_resolve: Callable[..., FeatureCacheResolution],
+        slide_resolve: Callable[..., FeatureCacheResolution],
+        loaded_tilings: list[LoadedTiling],
+        prepared_tilings: list[object],
+        tiling_dir: Path,
+        preprocessing: PreprocessingConfig,
+        tile_encoder_name: str,
+        tile_output_variant: str,
+        runtime_output_variant: str | None,
+        num_gpus: int | None,
+    ) -> FeatureCacheResolution:
+        """Extract what the tile and slide entries lack, under their locks; return the
+        slide entry, resolved again."""
         if progress.reporting_active():
             # The slide cache is the final one; a pending slide whose tile features are
             # cached is not embedded again.
@@ -1366,23 +1425,10 @@ class _PooledFeatureExtractor:
                 tiling_dir=tiling_dir,
                 preprocessing=preprocessing,
                 encoder_name=tile_encoder_name,
-                output_variant=str(tile_dependency_output["output_variant"]),
+                output_variant=tile_output_variant,
                 num_gpus=num_gpus,
             )
-            tile_cache = resolve_tile_cache(
-                cache_root=cache_root,
-                images=self._images,
-                tile_encoder_name=tile_encoder_name,
-                preprocessing=resolved_preprocessing,
-                execution=self._execution,
-                output_variant=str(tile_dependency_output["output_variant"]),
-                dtype=self._resolved_dtype(encoder_name=tile_encoder_name),
-                backend_provenance=backend_provenance,
-                complete_state="populated",
-                validate_payloads=self._cache.validate_payloads,
-                feature_identity=tile_identity,
-                tiling=tiling,
-            )
+            tile_cache = tile_resolve(complete_state="populated")
 
         self._populate_slide_cache(
             tile_cache=tile_cache,
@@ -1393,26 +1439,7 @@ class _PooledFeatureExtractor:
             output_variant=runtime_output_variant,
             num_gpus=num_gpus,
         )
-        refreshed = resolve_slide_cache(
-            cache_root=cache_root,
-            images=self._images,
-            slide_encoder_name=self._encoder.name,
-            tile_encoder_name=tile_encoder_name,
-            tile_preprocessing=resolved_preprocessing,
-            tile_execution=self._execution,
-            tile_output_variant=str(tile_dependency_output["output_variant"]),
-            execution=self._execution,
-            output_variant=resolved_output_variant,
-            dtype=self._resolved_dtype(),
-            backend_provenance=backend_provenance,
-            complete_state="populated",
-            validate_payloads=self._cache.validate_payloads,
-            feature_identity=slide_identity,
-            tiling=tiling,
-        )
-        self._write_cached_process_list(feature_dir, cache_resolution=refreshed)
-        self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=refreshed)
-        return CachedSetSource(feature_dir)
+        return slide_resolve(complete_state="populated")
 
     def _extract_patient_cached(
         self,
@@ -1448,27 +1475,29 @@ class _PooledFeatureExtractor:
             output_variant=runtime_output_variant,
             preprocessing=preprocessing,
         )
-        tile_cache = resolve_tile_cache(
+        tile_resolve = functools.partial(
+            resolve_tile_cache,
             cache_root=cache_root,
             images=self._images,
             tile_encoder_name=tile_encoder_name,
             preprocessing=resolved_preprocessing,
             execution=self._execution,
-            output_variant=str(tile_dependency_output["output_variant"]),
+            output_variant=tile_output_variant,
             dtype=self._resolved_dtype(encoder_name=tile_encoder_name),
             backend_provenance=backend_provenance,
             validate_payloads=self._cache.validate_payloads,
             feature_identity=tile_identity,
             tiling=tiling,
         )
-        patient_cache = resolve_patient_cache(
+        patient_resolve = functools.partial(
+            resolve_patient_cache,
             cache_root=cache_root,
             images=self._images,
             patient_encoder_name=self._encoder.name,
             tile_encoder_name=tile_encoder_name,
             tile_preprocessing=resolved_preprocessing,
             tile_execution=self._execution,
-            tile_output_variant=str(tile_dependency_output["output_variant"]),
+            tile_output_variant=tile_output_variant,
             execution=self._execution,
             output_variant=resolved_output_variant,
             dtype=self._resolved_dtype(),
@@ -1478,15 +1507,46 @@ class _PooledFeatureExtractor:
             tiling=tiling,
         )
         if self._adoption is not None:
-            self._adopt(loaded_tilings, tile_cache, patient_cache)
+            self._adopt(loaded_tilings, tile_resolve(), patient_resolve())
             return None
-        self._write_cache_marker(feature_dir, cache_resolution=patient_cache)
-        if tile_cache.complete and patient_cache.complete:
-            _report_checked(loaded_tilings, pending=())
-            self._write_cached_process_list(feature_dir, cache_resolution=patient_cache)
-            self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=patient_cache)
-            return CachedSetSource(feature_dir)
+        tile_cache, patient_cache = tile_resolve(check_only=True), patient_resolve(check_only=True)
+        if not (tile_cache.complete and patient_cache.complete):
+            with self._locked_with_tiles(patient_cache, tile_cache):
+                tile_cache, patient_cache = tile_resolve(), patient_resolve()
+                if not (tile_cache.complete and patient_cache.complete):
+                    self._fill_patient_cache(
+                        tile_cache,
+                        patient_cache,
+                        tile_resolve=tile_resolve,
+                        loaded_tilings=loaded_tilings,
+                        prepared_tilings=prepared_tilings,
+                        tiling_dir=tiling_dir,
+                        preprocessing=preprocessing,
+                        tile_encoder_name=tile_encoder_name,
+                        tile_output_variant=tile_output_variant,
+                        runtime_output_variant=runtime_output_variant,
+                        num_gpus=num_gpus,
+                    )
+                    return self._serve_from_cache(feature_dir, patient_resolve(complete_state="populated"))
+        _report_checked(loaded_tilings, pending=())
+        return self._serve_from_cache(feature_dir, patient_cache)
 
+    def _fill_patient_cache(
+        self,
+        tile_cache: FeatureCacheResolution,
+        patient_cache: FeatureCacheResolution,
+        *,
+        tile_resolve: Callable[..., FeatureCacheResolution],
+        loaded_tilings: list[LoadedTiling],
+        prepared_tilings: list[object],
+        tiling_dir: Path,
+        preprocessing: PreprocessingConfig,
+        tile_encoder_name: str,
+        tile_output_variant: str,
+        runtime_output_variant: str | None,
+        num_gpus: int | None,
+    ) -> None:
+        """Extract what the tile and patient entries lack, under their locks."""
         patient_id_map = self._patient_id_map_for_patient_encoder()
         if progress.reporting_active():
             # A row is pending when its patient is not in the patient cache.
@@ -1510,52 +1570,18 @@ class _PooledFeatureExtractor:
             tiling_dir=tiling_dir,
             preprocessing=preprocessing,
             encoder_name=tile_encoder_name,
-            output_variant=str(tile_dependency_output["output_variant"]),
+            output_variant=tile_output_variant,
             num_gpus=num_gpus,
-        )
-        tile_cache = resolve_tile_cache(
-            cache_root=cache_root,
-            images=self._images,
-            tile_encoder_name=tile_encoder_name,
-            preprocessing=resolved_preprocessing,
-            execution=self._execution,
-            output_variant=str(tile_dependency_output["output_variant"]),
-            dtype=self._resolved_dtype(encoder_name=tile_encoder_name),
-            backend_provenance=backend_provenance,
-            complete_state="populated",
-            validate_payloads=self._cache.validate_payloads,
-            feature_identity=tile_identity,
-            tiling=tiling,
         )
         self._populate_patient_cache(
             patient_cache=patient_cache,
-            tile_cache=tile_cache,
+            tile_cache=tile_resolve(complete_state="populated"),
             loaded_tilings=loaded_tilings,
             patient_id_map=patient_id_map,
             model_name=self._encoder.name,
             output_variant=runtime_output_variant,
             num_gpus=num_gpus,
         )
-        refreshed = resolve_patient_cache(
-            cache_root=cache_root,
-            images=self._images,
-            patient_encoder_name=self._encoder.name,
-            tile_encoder_name=tile_encoder_name,
-            tile_preprocessing=resolved_preprocessing,
-            tile_execution=self._execution,
-            tile_output_variant=str(tile_dependency_output["output_variant"]),
-            execution=self._execution,
-            output_variant=resolved_output_variant,
-            dtype=self._resolved_dtype(),
-            backend_provenance=backend_provenance,
-            complete_state="populated",
-            validate_payloads=self._cache.validate_payloads,
-            feature_identity=patient_identity,
-            tiling=tiling,
-        )
-        self._write_cached_process_list(feature_dir, cache_resolution=refreshed)
-        self._materialize_feature_dir_from_cache(feature_dir, cache_resolution=refreshed)
-        return CachedSetSource(feature_dir)
 
     def _populate_patient_cache(
         self,

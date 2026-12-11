@@ -97,6 +97,59 @@ A sample counts as cached only when an extraction committed its signature to
 for example after an interrupted run, are never signed from the cache manifest.
 soma hands them back to slide2vec, which checks them or extracts them again.
 
+.. _cache-shared-by-launches:
+
+Launches that share a cache
+---------------------------
+
+Several launches can start on one cache root at the same time, for example one
+launch per fold with ``run.folds`` and a shared ``run.run_id``. They wait for each
+other instead of extracting the same samples twice.
+
+Each entry holds a lock file, ``entry.lock``, next to its ``cache_metadata.json``.
+A launch first reads the entry without the lock. When every sample it needs is
+there, it is a cache hit: it takes no lock and creates no lock file. Otherwise it
+takes the entry's lock, reads the entry again, and extracts only what is still
+missing. A launch that finds the lock taken waits until it is free. It then finds
+the samples the other launch extracted, and extracts only the rest. If the other
+launch died, it extracts what that launch left.
+
+Each entry has its own lock. A launch holds the tiling entry's lock while it tiles,
+and its feature entry's lock while it extracts. So two launches with different
+encoders on the same slides wait for each other only while one of them tiles. A
+slide or patient extraction also holds the lock of the tile entry it aggregates
+from. Launches that need different samples of one entry take turns: they do not
+extract their parts side by side.
+
+A launch that waits logs one line that names the entry and the launch it waits
+for: its host, its process id and the time it took the lock. It logs a second line
+when it gets the lock::
+
+    Waiting for the tile cache entry <root>/tile/<key>, held by process 4242 on node-1 (since 2026-12-11T09:30:12+01:00).
+    Got the tile cache entry <root>/tile/<key>.
+
+There is no timeout: a launch waits as long as the other one extracts. The lock is
+an ``flock``, which the system releases when its holder dies, so a killed launch
+leaves no lock behind. A directory that holds only ``entry.lock`` is no entry yet.
+
+Launches of one run id also take turns in the run directory (see
+:ref:`parallel-folds`).
+
+The lock has limits:
+
+- Where the file system refuses ``flock``, soma logs a warning and goes on without
+  the lock. The launches then race: they can extract the same samples, and one
+  launch can drop what another one recorded in ``cache_metadata.json``.
+- On a network share mounted with the ``soft`` option, for example a CIFS share, a
+  network cut can make the server drop a lock while its holder still runs. The
+  launches then race in the same way, and soma does not detect it.
+- The lock has been tested on a local disk only. Whether it holds between
+  machines on a network share is still to be checked
+  (`#822 <https://github.com/clemsgrs/soma/issues/822>`_).
+
+Where the lock cannot be trusted, run one extraction first, alone. The launches
+that follow then find every sample in the cache, and take no lock.
+
 Pre-cropped images
 ------------------
 

@@ -33,7 +33,8 @@ def run_representation(pipeline) -> "PipelineResult":
     plan = pipeline.plan
     layout, _ = open_run(plan, config=pipeline.config, num_folds=pipeline.cohort.num_folds)
     with RunRecorder(layout, plan) as recorder:
-        context = pipeline._features(layout.run_dir)
+        with pipeline._preparing(layout.run_dir):
+            context = pipeline._features(layout.run_dir)
         log_path = layout.run_dir / "run.log"
         log_path.write_text("Starting task-free CRoMa representation evaluation.\n", encoding="utf-8")
         result = evaluate_representation(

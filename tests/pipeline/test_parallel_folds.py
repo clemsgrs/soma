@@ -111,7 +111,8 @@ def test_the_launch_completes_the_run_with_its_own_config(fold_runs):
     for name in ("config.yaml", "plan.yaml"):
         run = yaml.safe_load((parallel.run_dir / name).read_text())["run"]
         assert run["folds"] is None and run["run_id"] is None, name
-    assert list(parallel.run_dir.glob(".*")) == []
+    # The prepare lock stays: an independent launch of the run may still take it.
+    assert [path.name for path in parallel.run_dir.glob(".*")] == [".fold_prepare.lock"]
 
 
 def _extracted(snapshot: dict[str, list[int]]) -> dict[str, list[int]]:

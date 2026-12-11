@@ -537,6 +537,13 @@ that finds every fold complete writes the summary, so finish with one launch
 without ``run.folds`` if no fold launch ended last. Two launches given the same
 fold would both train it: the selection is not a lock.
 
+The launches can start at the same time. Each one extracts its features into the
+run directory, and they take turns there: a launch holds ``.fold_prepare.lock`` in
+the run directory while it extracts and writes the run's tiling stub and
+extraction record. The file stays after the run. In the feature cache, the first
+launch extracts and the others wait for it, then reuse its features (see
+:ref:`cache-shared-by-launches`).
+
 .. _log-output:
 
 Log output

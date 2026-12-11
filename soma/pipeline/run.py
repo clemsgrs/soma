@@ -26,6 +26,7 @@ from rich.console import Console
 from soma import extract
 from soma._internal.logging import ensure_default_logging
 from soma._internal.atomic_io import atomic_write_json
+from soma._internal.file_lock import exclusive_lock
 from soma.extract.cache import resolve_cache_root
 from soma.config import ExperimentConfig
 from soma.data import AnnotationManifest, Cohort, FoldSplit, GridSource, ImageManifest, TileImageSource
@@ -337,27 +338,16 @@ class Pipeline:
 
     @contextlib.contextmanager
     def _preparing(self, run_dir: Path) -> Iterator[None]:
-        """In a fold's worker, prepare the features while no other fold's worker does.
+        """Prepare the features while no other launch prepares into this run dir.
 
-        Every worker extracts into the same run dir (a cache hit, but one that rewrites
-        the run dir's tiling stub and extraction record), so they take turns. The
-        launch that started them prepared first and removes the lock file afterwards.
+        Launches of one run id (a ``devices`` launch's fold workers, or independent
+        ``run.folds`` launches) extract into the same run dir: a cache hit still rewrites
+        its tiling stub and extraction record, so they take turns. The lock file stays:
+        no launch knows whether another one still needs it. A cache entry's lock is
+        only ever taken inside this one (ADR 0032).
         """
-        if self._summarizes:
+        with exclusive_lock(Path(run_dir) / _PREPARE_LOCK, name=f"the preparation of the run directory {run_dir}"):
             yield
-            return
-        import fcntl
-
-        with open(Path(run_dir) / _PREPARE_LOCK, "a") as handle:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX)
-            except OSError as exc:  # a file system without locks: prepare at once
-                logger.warning("Could not lock %s (%s); preparing without it.", handle.name, exc)
-            try:
-                yield
-            finally:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(handle, fcntl.LOCK_UN)
 
     def _train_on_devices(self, layout, devices: tuple[str, ...]) -> None:
         """Train each pending fold in a worker process, at most one per device entry at a
@@ -397,7 +387,6 @@ class Pipeline:
             # Each worker recorded its own config (its run.folds and run.run_id); the run
             # keeps the one it was started with, so config.yaml and plan.yaml replay it.
             record_plan(run_dir, self._plan, config=self._config)
-            (run_dir / _PREPARE_LOCK).unlink(missing_ok=True)
 
     def _fold_config(self, fold: int, run_id: str) -> ExperimentConfig:
         """The config a fold's worker runs: this one, trained on ``fold`` into this run."""

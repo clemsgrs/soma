@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import csv
+import io
 import logging
+import os
 import shutil
 from pathlib import Path
 from typing import Any, Sequence
@@ -12,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 from slide2vec.utils.tiling_io import load_tiling_process_df
 
+from soma._internal.atomic_io import atomic_write_text
 from soma.extract.cache._types import (
     CACHE_METADATA_NAME,
     MANIFEST_NAME,
@@ -272,6 +275,7 @@ def resolve_tiling_cache(
     complete_state: str = "hit",
     check_backends: bool = True,
     num_probe_workers: int = 1,
+    check_only: bool = False,
 ) -> TilingCacheResolution:
     """The tiling cache entry of ``images`` under ``preprocessing``, and whether it is
     complete.
@@ -280,6 +284,10 @@ def resolve_tiling_cache(
     resolves to now, which opens every file under ``auto`` (on ``num_probe_workers``
     threads). It runs only on an entry that every other check accepts. Pass ``False``
     right after tiling: hs2p has just written the rows in this environment.
+
+    ``check_only`` reads the entry's state and writes nothing. A missing or incomplete
+    entry comes back incomplete, unreported: the caller takes the entry's lock and
+    resolves it again without ``check_only`` (ADR 0032).
     """
     metadata = _build_tiling_cache_metadata(
         preprocessing=preprocessing,
@@ -291,15 +299,37 @@ def resolve_tiling_cache(
         images=images,
         cache_key=str(metadata["cache_key"]),
     )
-    cache_dir = _tiling_cache_dir(cache_root, str(metadata["cache_key"]))
+    key = str(metadata["cache_key"])
+    cache_dir = _tiling_cache_dir(cache_root, key)
     metadata_path = cache_dir / CACHE_METADATA_NAME
     manifest_path = cache_dir / MANIFEST_NAME
     process_list_path = cache_dir / PROCESS_LIST_NAME
     artifacts_dir = cache_dir / "artifacts"
     previews_dir = cache_dir / "previews"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
-    previews_dir.mkdir(parents=True, exist_ok=True)
+
+    def resolution(metadata: dict[str, Any], *, complete: bool, reason: str | None) -> TilingCacheResolution:
+        return TilingCacheResolution(
+            key=str(metadata.get("cache_key", key)),
+            cache_dir=cache_dir,
+            metadata_path=metadata_path,
+            manifest_path=manifest_path,
+            reused=complete,
+            complete=complete,
+            metadata=metadata,
+            process_list_path=process_list_path,
+            artifacts_dir=artifacts_dir,
+            cache_ids=cache_ids,
+            cache_stem_by_id=cache_stem_by_id,
+            reason=reason,
+        )
+
+    if check_only and not metadata_path.is_file():
+        # A directory that holds only the entry's lock file is no entry either.
+        return resolution(metadata, complete=False, reason="no entry")
+    if not check_only:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        previews_dir.mkdir(parents=True, exist_ok=True)
     _emit_cache_resolve_log(
         cache_label="tiling",
         cache_dir=cache_dir,
@@ -329,27 +359,16 @@ def resolve_tiling_cache(
             check_backends=check_backends,
             num_probe_workers=num_probe_workers,
         )
-        _emit_cache_state_log(
-            cache_label="tiling",
-            cache_dir=cache_dir,
-            complete=validation.complete,
-            complete_state=complete_state,
-            reason=validation.reason,
-        )
-        return TilingCacheResolution(
-            key=str(existing["cache_key"]),
-            cache_dir=cache_dir,
-            metadata_path=metadata_path,
-            manifest_path=manifest_path,
-            reused=validation.complete,
-            complete=validation.complete,
-            metadata=existing,
-            process_list_path=process_list_path,
-            artifacts_dir=artifacts_dir,
-            cache_ids=cache_ids,
-            cache_stem_by_id=cache_stem_by_id,
-            reason=validation.reason,
-        )
+        if not (check_only and not validation.complete):
+            # A check's miss is reported by the resolution under the lock.
+            _emit_cache_state_log(
+                cache_label="tiling",
+                cache_dir=cache_dir,
+                complete=validation.complete,
+                complete_state=complete_state,
+                reason=validation.reason,
+            )
+        return resolution(existing, complete=validation.complete, reason=validation.reason)
 
     _write_manifest(manifest_path, dataset_manifest_rows(images))
     _write_metadata(metadata_path, metadata)
@@ -360,20 +379,7 @@ def resolve_tiling_cache(
         complete_state=complete_state,
         reason="initializing",
     )
-    return TilingCacheResolution(
-        key=str(metadata["cache_key"]),
-        cache_dir=cache_dir,
-        metadata_path=metadata_path,
-        manifest_path=manifest_path,
-        reused=False,
-        complete=False,
-        metadata=metadata,
-        process_list_path=process_list_path,
-        artifacts_dir=artifacts_dir,
-        cache_ids=cache_ids,
-        cache_stem_by_id=cache_stem_by_id,
-        reason="initializing",
-    )
+    return resolution(metadata, complete=False, reason="initializing")
 
 
 def write_tiling_cache_payload(
@@ -428,7 +434,10 @@ def write_tiling_cache_payload(
             )
             destination.parent.mkdir(parents=True, exist_ok=True)
             if not _is_same_file(source_path, destination):
-                shutil.copyfile(source_path, destination)
+                # A launch that reads the entry without its lock never sees a torn file.
+                staging = destination.with_name(f".{destination.name}.tmp-{os.getpid()}")
+                shutil.copyfile(source_path, staging)
+                os.replace(staging, destination)
             rewritten[column_name] = str(destination.resolve())
         rows_by_stem[sample_cache_stem] = rewritten
 
@@ -439,10 +448,12 @@ def write_tiling_cache_payload(
                 extra_columns.append(key)
     resolved_fieldnames = [*fieldnames, *extra_columns]
     rows = [rows_by_stem[key] for key in sorted(rows_by_stem)]
-    with cache_resolution.process_list_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=resolved_fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
+    # The process list lists a sample once its artifacts are in place, in one replace.
+    text = io.StringIO(newline="")
+    writer = csv.DictWriter(text, fieldnames=resolved_fieldnames)
+    writer.writeheader()
+    writer.writerows(rows)
+    atomic_write_text(cache_resolution.process_list_path, text.getvalue(), newline="")
 
 
 def write_tiling_cache_stub(

@@ -290,6 +290,7 @@ def checked_metadata(
     cache_stem_by_id: Mapping[str, str],
     identity_key: Callable[[str], str],
     check: TilingCheck,
+    quiet: bool = False,
 ) -> dict[str, Any]:
     """``existing``, the entry's metadata, once its tiling records are checked.
 
@@ -297,7 +298,8 @@ def checked_metadata(
     from its current tiling, or it has no record. Under ``error``, stale samples raise
     :class:`CacheTilingMismatch` before any sample is counted as a hit. Under
     ``reextract``, they are returned unsigned, so they are extracted again; the record on
-    disk is left as it is until their new features are committed.
+    disk is left as it is until their new features are committed. ``quiet`` returns them
+    unsigned either way, without a warning: a check before the entry's lock is taken.
     """
     signatures = existing.get("sample_identity_signature_by_id", {})
     recorded = existing.get(TILING_RECORD_METADATA_KEY, {})
@@ -313,6 +315,13 @@ def checked_metadata(
             stale[str(cache_id)] = (recorded.get(key), current)
     if not stale:
         return existing
+    stale_keys = {identity_key(cache_id) for cache_id in stale}
+    unsigned = {
+        **existing,
+        "sample_identity_signature_by_id": {key: value for key, value in signatures.items() if key not in stale_keys},
+    }
+    if quiet:
+        return unsigned
     counted = _count(len(stale), "patient" if cache_kind == "patient" else "sample")
     summary = (
         f"Feature cache at {cache_dir} holds {counted} whose tiling changed since their "
@@ -321,13 +330,7 @@ def checked_metadata(
     )
     if check.on_mismatch == "reextract":
         logger.warning("%s Extracting %s again (cache.on_identity_mismatch).", summary, counted)
-        stale_keys = {identity_key(cache_id) for cache_id in stale}
-        return {
-            **existing,
-            "sample_identity_signature_by_id": {
-                key: value for key, value in signatures.items() if key not in stale_keys
-            },
-        }
+        return unsigned
     raise CacheTilingMismatch(
         f"{summary} Set cache.on_identity_mismatch: reextract to extract them again. An "
         "entry written before feature entries recorded their tiling has no record: soma "

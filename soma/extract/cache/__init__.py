@@ -96,6 +96,7 @@ from soma.extract.cache.tiling_record import (
     tiling_record,
 )
 from soma.extract.cache.compute_key import compute_cache_key
+from soma.extract.cache.lock import ENTRY_LOCK_NAME, entry_lock
 from soma.extract.cache.features import (
     _build_dense_cache_metadata,
     _build_hierarchical_cache_metadata,
@@ -124,6 +125,7 @@ __all__ = [
     "CacheFeatureIdentityMismatch",
     "CacheGeometryMismatch",
     "CacheTilingMismatch",
+    "ENTRY_LOCK_NAME",
     "TILING_RECORD_METADATA_KEY",
     "TilingCheck",
     "tiling_record",
@@ -155,6 +157,7 @@ __all__ = [
     "compute_cache_key",
     "dataset_manifest_rows",
     "dense_signature",
+    "entry_lock",
     "execution_signature",
     "invalidate_sample_identities",
     "manifest_digest",
