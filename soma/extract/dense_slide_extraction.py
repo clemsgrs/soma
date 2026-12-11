@@ -27,6 +27,7 @@ the mask crops are the only cached payloads.
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -36,6 +37,7 @@ from pathlib import Path
 from slide2vec import DenseOptions, ExecutionOptions, Model, PreprocessingConfig, SlideRegions
 
 from soma.extract.cache import (
+    FeatureCacheResolution,
     FeatureIdentityCheck,
     dense_extraction_geometry,
     record_feature_dim,
@@ -46,6 +48,7 @@ from soma.extract.cache import (
     roi_sampling_signature,
 )
 from soma.extract import progress
+from soma.extract.cache.lock import entry_lock
 from soma.extract.cache.options import CacheOptions
 from soma.models.encoders import EncoderLeaf
 from soma.data.manifests import AnnotationManifest, ImageManifest
@@ -271,39 +274,53 @@ class _SlideRegionExtractor:
         )
         logger.info("Dense grid storage dtype resolved to %s", dense_dtype)
 
-        cache_resolution = None
-        # slide2vec appends ``dense_embeddings/`` to output_dir, and that subdirectory is
-        # exactly the dense cache's features_dir — so the payload root is the cache dir.
-        out_root = feature_dir
-        if self._cache.enabled:
-            cache_root = resolve_cache_root(self._cache, feature_dir=feature_dir)
-            cache_resolution = resolve_dense_cache(
-                cache_root=cache_root,
-                images=self._images,
-                tile_encoder_name=self._encoder.name,
-                patch_size=patch_size,
-                dense=self._dense,
-                execution=self._execution,
-                dtype=dense_dtype,
-                sampling_signature=signature,
-                validate_payloads=self._cache.validate_payloads,
-                payload_stem_by_id=payload_stems,
-                extraction_geometry=dense_extraction_geometry(
-                    encoder_name=self._encoder.name,
-                    target_size_px=self._target_size,
-                    window_size=self._dense.window_size,
-                ),
-                feature_identity=self._feature_identity_check(feature_dir, dtype=dense_dtype),
-            )
-            if cache_resolution.complete:
-                self._report_checked({})
-                logger.info(
-                    "Reusing cached ROI dense grids from %s",
-                    cache_resolution.features_dir,
-                )
-                return CachedGridSource(cache_resolution.cache_dir, payload_stems=payload_stems)
-            out_root = cache_resolution.cache_dir
+        if not self._cache.enabled:
+            self._encode(None, feature_dir, dtype=dense_dtype)
+            return CachedGridSource(feature_dir, payload_stems=payload_stems)
+        resolve = functools.partial(
+            resolve_dense_cache,
+            cache_root=resolve_cache_root(self._cache, feature_dir=feature_dir),
+            images=self._images,
+            tile_encoder_name=self._encoder.name,
+            patch_size=patch_size,
+            dense=self._dense,
+            execution=self._execution,
+            dtype=dense_dtype,
+            sampling_signature=signature,
+            validate_payloads=self._cache.validate_payloads,
+            payload_stem_by_id=payload_stems,
+            extraction_geometry=dense_extraction_geometry(
+                encoder_name=self._encoder.name,
+                target_size_px=self._target_size,
+                window_size=self._dense.window_size,
+            ),
+            feature_identity=self._feature_identity_check(feature_dir, dtype=dense_dtype),
+        )
+        # Check first; lock the entry only to write it (ADR 0032).
+        cache_resolution = resolve(check_only=True)
+        if not cache_resolution.complete:
+            with entry_lock(cache_resolution.cache_dir, kind="dense"):
+                cache_resolution = resolve()
+                if not cache_resolution.complete:
+                    # slide2vec appends ``dense_embeddings/`` to output_dir, and that
+                    # subdirectory is the dense cache's features_dir: the payload root is
+                    # the cache dir.
+                    out_root = cache_resolution.cache_dir
+                    self._encode(cache_resolution, out_root, dtype=dense_dtype)
+                    return CachedGridSource(out_root, payload_stems=payload_stems)
+        self._report_checked({})
+        logger.info("Reusing cached ROI dense grids from %s", cache_resolution.features_dir)
+        return CachedGridSource(cache_resolution.cache_dir, payload_stems=payload_stems)
 
+    def _encode(
+        self,
+        cache_resolution: FeatureCacheResolution | None,
+        out_root: Path,
+        *,
+        dtype: str,
+    ) -> None:
+        """Encode the ROIs ``cache_resolution`` lacks (every ROI without a cache) into
+        ``out_root``, and commit them to the cache entry, whose lock the caller holds."""
         # Resume: encode only the ROIs absent from the cache (the missing set comes
         # from the shared FeatureCacheResolution contract — no inline missing-logic).
         # A slide whose every ROI is already cached is dropped here, so it is never
@@ -313,7 +330,7 @@ class _SlideRegionExtractor:
             wanted = set(cache_resolution.missing_sample_ids())
             if not wanted:
                 self._report_checked({})
-                return CachedGridSource(out_root, payload_stems=payload_stems)
+                return
 
         # Group ROI coordinates by parent slide: one SlideRegions per slide, so slide2vec
         # opens and reads each slide once.
@@ -330,11 +347,11 @@ class _SlideRegionExtractor:
 
         self._report_checked(coords_by_slide)
         if not coords_by_slide:
-            return CachedGridSource(out_root, payload_stems=payload_stems)
+            return
 
         # Cache miss (or cache disabled): extraction needs the encoder, so load it now.
         model = Model.from_preset(self._encoder.name, **self._encoder.params)
-        execution = self._embed_execution(out_root, dtype=dense_dtype)
+        execution = self._embed_execution(out_root, dtype=dtype)
         regions_by_effective_spacing: dict[float, list[SlideRegions]] = defaultdict(list)
         for slide_id, coords in coords_by_slide.items():
             effective_spacing = effective_spacing_um(
@@ -368,12 +385,11 @@ class _SlideRegionExtractor:
                 int(artifacts[0].feature_dim),
                 validate_payloads=self._cache.validate_payloads,
             )
-            cache_resolution = record_sample_identity_signatures(
+            record_sample_identity_signatures(
                 cache_resolution,
                 [roi.sample_id for roi in self._rois],
                 validate_payloads=self._cache.validate_payloads,
             )
-        return CachedGridSource(out_root, payload_stems=payload_stems)
 
     def _report_checked(self, coords_by_slide: Mapping[str, Sequence[tuple[int, int]]]) -> None:
         """Tell the progress hook which slides have ROIs to encode, and how many each."""

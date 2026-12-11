@@ -44,6 +44,7 @@ from soma.extract.cache.tiling_record import (
     patient_tiling_check,
     record_tilings,
 )
+from soma.extract.cache.lock import ENTRY_LOCK_NAME
 from soma.extract.cache.io import (
     _CacheValidationProgress,
     _emit_cache_resolve_log,
@@ -640,7 +641,16 @@ def _resolve_cache(
     payload_stem_by_id: dict[str, str] | None = None,
     feature_identity: FeatureIdentityCheck | None = None,
     tiling: TilingCheck | None = None,
+    check_only: bool = False,
 ) -> FeatureCacheResolution:
+    """The entry ``key`` of ``cache_kind`` for ``cache_ids``, and whether it is complete.
+
+    ``check_only`` reads the entry's state and writes nothing: no directory, no record,
+    no deletion. It returns a complete resolution only for a hit that needs no write.
+    Every other state, a missing entry included, comes back incomplete, without a
+    warning or a mismatch error: the caller takes the entry's lock and resolves it again
+    without ``check_only``, which settles it (ADR 0032).
+    """
     cache_dir = _cache_dir(cache_root, cache_kind, key)
     tiling_records = None if tiling is None else dict(tiling.records)
     features_dir = cache_dir / _features_subdir_for_kind(cache_kind)
@@ -657,27 +667,33 @@ def _resolve_cache(
         payload_stem_by_id = identity_key_by_id
     manifest_path = cache_dir / MANIFEST_NAME
     adopting = tiling is not None and tiling.adopting
-    if adopting and not metadata_path.is_file():
-        # Nothing to adopt, and adoption writes no entry.
+
+    def resolution(metadata: dict[str, Any], validation: CacheValidationResult) -> FeatureCacheResolution:
         return FeatureCacheResolution(
             key=key,
             cache_dir=cache_dir,
             metadata_path=metadata_path,
             manifest_path=manifest_path,
-            reused=False,
-            complete=False,
-            metadata={},
+            reused=validation.complete,
+            complete=validation.complete,
+            metadata=metadata,
             cache_kind=cache_kind,
             features_dir=features_dir,
             cache_ids=tuple(str(cache_id) for cache_id in cache_ids),
             cache_stem_by_id={str(cache_id): str(stem) for cache_id, stem in cache_stem_by_id.items()},
-            validation=CacheValidationResult(complete=False, reason="no entry"),
+            validation=validation,
             payload_stem_by_id=payload_stem_by_id,
             identity_key_by_id=identity_key_by_id,
             tiling_records=tiling_records,
         )
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    features_dir.mkdir(parents=True, exist_ok=True)
+
+    if (adopting or check_only) and not metadata_path.is_file():
+        # Nothing to adopt, and adoption writes no entry; a check writes nothing. A
+        # directory that holds only the entry's lock file is no entry either.
+        return resolution({}, CacheValidationResult(complete=False, reason="no entry"))
+    if not check_only:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        features_dir.mkdir(parents=True, exist_ok=True)
     _emit_cache_resolve_log(
         cache_label="feature",
         cache_dir=cache_dir,
@@ -714,7 +730,10 @@ def _resolve_cache(
                 metadata_path=metadata_path,
                 existing=existing,
                 check=feature_identity,
+                check_only=check_only,
             )
+        if stale_reason is not None and check_only:
+            return resolution(existing, CacheValidationResult(complete=False, reason=stale_reason))
         if stale_reason is not None and adopting:
             raise ValueError(
                 f"Feature cache at {cache_dir} cannot be reused ({stale_reason}), so there is "
@@ -722,8 +741,15 @@ def _resolve_cache(
             )
         if stale_reason is not None:
             # No feature in the cache can be kept, whatever samples this run asks for:
-            # delete it, and initialize it below like a cache that never existed.
-            shutil.rmtree(cache_dir)
+            # empty it, and initialize it below like a cache that never existed. Its lock
+            # file stays: the caller holds it, and waiters have it open.
+            for path in list(cache_dir.iterdir()):
+                if path.name == ENTRY_LOCK_NAME:
+                    continue
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
             features_dir.mkdir(parents=True)
             initial_reason = stale_reason
 
@@ -739,6 +765,7 @@ def _resolve_cache(
                     cache_id if identity_key_by_id is None else identity_key_by_id[cache_id]
                 ),
                 check=tiling,
+                quiet=check_only,
             )
         validation, present, expected = _validate_feature_cache_contents(
             features_dir=features_dir,
@@ -750,6 +777,9 @@ def _resolve_cache(
             identity_key_by_id=identity_key_by_id,
             cache_kind=cache_kind,
         )
+        if check_only and not validation.complete:
+            # The resolution under the lock reports the state.
+            return resolution(existing, validation)
         partial = not validation.complete and present > 0 and expected > 0
         reason = validation.reason
         if partial:
@@ -777,23 +807,7 @@ def _resolve_cache(
             complete_state=complete_state,
             reason=reason,
         )
-        return FeatureCacheResolution(
-            key=key,
-            cache_dir=cache_dir,
-            metadata_path=metadata_path,
-            manifest_path=manifest_path,
-            reused=validation.complete,
-            complete=validation.complete,
-            metadata=existing,
-            cache_kind=cache_kind,
-            features_dir=features_dir,
-            cache_ids=tuple(str(cache_id) for cache_id in cache_ids),
-            cache_stem_by_id={str(cache_id): str(stem) for cache_id, stem in cache_stem_by_id.items()},
-            validation=validation,
-            payload_stem_by_id=payload_stem_by_id,
-            identity_key_by_id=identity_key_by_id,
-            tiling_records=tiling_records,
-        )
+        return resolution(existing, validation)
 
     if manifest_rows is not None:
         _write_manifest(manifest_path, manifest_rows)
@@ -807,23 +821,7 @@ def _resolve_cache(
         complete=False,
         reason=initial_reason,
     )
-    return FeatureCacheResolution(
-        key=key,
-        cache_dir=cache_dir,
-        metadata_path=metadata_path,
-        manifest_path=manifest_path,
-        reused=False,
-        complete=False,
-        metadata=metadata,
-        cache_kind=cache_kind,
-        features_dir=features_dir,
-        cache_ids=tuple(str(cache_id) for cache_id in cache_ids),
-        cache_stem_by_id={str(cache_id): str(stem) for cache_id, stem in cache_stem_by_id.items()},
-        validation=CacheValidationResult(complete=False, reason=initial_reason),
-        payload_stem_by_id=payload_stem_by_id,
-        identity_key_by_id=identity_key_by_id,
-        tiling_records=tiling_records,
-    )
+    return resolution(metadata, CacheValidationResult(complete=False, reason=initial_reason))
 
 
 def resolve_tile_cache(
@@ -843,6 +841,7 @@ def resolve_tile_cache(
     extraction_geometry: dict[str, Any] | None = None,
     feature_identity: FeatureIdentityCheck | None = None,
     tiling: TilingCheck | None = None,
+    check_only: bool = False,
 ) -> FeatureCacheResolution:
     metadata = _build_tile_cache_metadata(
         tile_encoder_name=tile_encoder_name,
@@ -873,6 +872,7 @@ def resolve_tile_cache(
         validate_payloads=validate_payloads,
         feature_identity=feature_identity,
         tiling=tiling,
+        check_only=check_only,
     )
 
 
@@ -887,6 +887,7 @@ def resolve_image_cache(
     complete_state: str = "hit",
     validate_payloads: bool = False,
     feature_identity: FeatureIdentityCheck | None = None,
+    check_only: bool = False,
 ) -> FeatureCacheResolution:
     """Resolve the cache for given-geometry images (pre-cropped patch datasets).
 
@@ -910,6 +911,7 @@ def resolve_image_cache(
         validate_payloads=validate_payloads,
         cache_kind="image",
         feature_identity=feature_identity,
+        check_only=check_only,
     )
 
 
@@ -930,6 +932,7 @@ def resolve_slide_cache(
     validate_payloads: bool = False,
     feature_identity: FeatureIdentityCheck | None = None,
     tiling: TilingCheck | None = None,
+    check_only: bool = False,
 ) -> FeatureCacheResolution:
     tile_dependency_signature = {
         "tile_encoder_name": str(tile_encoder_name),
@@ -969,6 +972,7 @@ def resolve_slide_cache(
         validate_payloads=validate_payloads,
         feature_identity=feature_identity,
         tiling=tiling,
+        check_only=check_only,
     )
 
 
@@ -989,6 +993,7 @@ def resolve_patient_cache(
     validate_payloads: bool = False,
     feature_identity: FeatureIdentityCheck | None = None,
     tiling: TilingCheck | None = None,
+    check_only: bool = False,
 ) -> FeatureCacheResolution:
     tile_dependency_signature = {
         "tile_encoder_name": str(tile_encoder_name),
@@ -1028,6 +1033,7 @@ def resolve_patient_cache(
         validate_payloads=validate_payloads,
         feature_identity=feature_identity,
         tiling=patient_tiling_check(images, tiling) if tiling is not None else None,
+        check_only=check_only,
     )
 
 
@@ -1046,6 +1052,7 @@ def resolve_hierarchical_cache(
     extraction_geometry: dict[str, Any] | None = None,
     feature_identity: FeatureIdentityCheck | None = None,
     tiling: TilingCheck | None = None,
+    check_only: bool = False,
 ) -> FeatureCacheResolution:
     metadata = _build_hierarchical_cache_metadata(
         tile_encoder_name=tile_encoder_name,
@@ -1075,6 +1082,7 @@ def resolve_hierarchical_cache(
         validate_payloads=validate_payloads,
         feature_identity=feature_identity,
         tiling=tiling,
+        check_only=check_only,
     )
 
 
@@ -1096,6 +1104,7 @@ def resolve_dense_cache(
     extraction_geometry: dict[str, Any] | None = None,
     cache_kind: str = "dense",
     feature_identity: FeatureIdentityCheck | None = None,
+    check_only: bool = False,
 ) -> FeatureCacheResolution:
     metadata = _build_dense_cache_metadata(
         tile_encoder_name=tile_encoder_name,
@@ -1129,6 +1138,7 @@ def resolve_dense_cache(
         validate_payloads=validate_payloads,
         payload_stem_by_id=payload_stem_by_id,
         feature_identity=feature_identity,
+        check_only=check_only,
     )
 
 

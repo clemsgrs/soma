@@ -20,6 +20,7 @@ patch-aligned windows and blends the token grids.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
 import os
 from contextlib import contextmanager
@@ -29,6 +30,7 @@ from slide2vec import DenseImageOptions, DenseOptions, ExecutionOptions, ImageSp
 from slide2vec.encoders.registry import resolve_patch_size
 
 from soma.extract.cache import (
+    FeatureCacheResolution,
     FeatureIdentityCheck,
     build_dense_cache_key,
     dense_extraction_geometry,
@@ -39,6 +41,7 @@ from soma.extract.cache import (
     resolve_cache_dtype,
 )
 from soma.extract import progress
+from soma.extract.cache.lock import entry_lock
 from soma.extract.cache.options import CacheOptions
 from soma.models.encoders import EncoderLeaf
 from soma.data.manifests import ImageManifest
@@ -177,7 +180,6 @@ class _DenseImageExtractor:
         # load / CUDA context — the common case for campaign reruns. The model is
         # constructed on the miss path below, where extraction genuinely needs it.
         patch_size = resolve_patch_size(self._encoder.name)
-        geometry = compute_dense_geometry(target_size=self._target_size, patch_size=patch_size)
 
         # Announce the resolved dense-input mode before the cache check, so it shows on a
         # cache hit too (extraction only runs on a miss).
@@ -194,36 +196,52 @@ class _DenseImageExtractor:
         )
         logger.info("Dense grid storage dtype resolved to %s", dense_dtype)
 
-        cache_resolution = None
-        out_root = feature_dir
-        payload_dir = feature_dir / DENSE_IMAGE_PAYLOAD_SUBDIR
-        if self._cache.enabled:
-            cache_root = resolve_cache_root(self._cache, feature_dir=feature_dir)
-            cache_resolution = resolve_dense_cache(
-                cache_root=cache_root,
-                images=self._images,
-                tile_encoder_name=self._encoder.name,
-                patch_size=patch_size,
-                dense=self._options,
-                execution=self._execution,
-                dtype=dense_dtype,
-                validate_payloads=self._cache.validate_payloads,
-                cache_kind="dense_image",
-                extraction_geometry=dense_extraction_geometry(
-                    encoder_name=self._encoder.name,
-                    target_size_px=self._target_size,
-                    window_size=self._options.window_size,
-                ),
-                feature_identity=self._feature_identity_check(feature_dir, dtype=dense_dtype),
-            )
-            payload_dir = cache_resolution.features_dir
-            if cache_resolution.complete:
-                progress.report("soma.checked", pending=[])
-                logger.info("Reusing cached dense grids from %s", cache_resolution.features_dir)
-                return CachedGridSource(payload_dir)
-            # slide2vec appends its own payload subdir, so it is handed the cache dir.
-            out_root = cache_resolution.cache_dir
+        if not self._cache.enabled:
+            self._encode(None, feature_dir, patch_size=patch_size, dtype=dense_dtype)
+            return CachedGridSource(feature_dir / DENSE_IMAGE_PAYLOAD_SUBDIR)
+        resolve = functools.partial(
+            resolve_dense_cache,
+            cache_root=resolve_cache_root(self._cache, feature_dir=feature_dir),
+            images=self._images,
+            tile_encoder_name=self._encoder.name,
+            patch_size=patch_size,
+            dense=self._options,
+            execution=self._execution,
+            dtype=dense_dtype,
+            validate_payloads=self._cache.validate_payloads,
+            cache_kind="dense_image",
+            extraction_geometry=dense_extraction_geometry(
+                encoder_name=self._encoder.name,
+                target_size_px=self._target_size,
+                window_size=self._options.window_size,
+            ),
+            feature_identity=self._feature_identity_check(feature_dir, dtype=dense_dtype),
+        )
+        # Check first; lock the entry only to write it (ADR 0032).
+        cache_resolution = resolve(check_only=True)
+        if not cache_resolution.complete:
+            with entry_lock(cache_resolution.cache_dir, kind="dense_image"):
+                cache_resolution = resolve()
+                if not cache_resolution.complete:
+                    # slide2vec appends its own payload subdir, so it is handed the cache dir.
+                    out_root = cache_resolution.cache_dir
+                    self._encode(cache_resolution, out_root, patch_size=patch_size, dtype=dense_dtype)
+                    return CachedGridSource(cache_resolution.features_dir)
+        progress.report("soma.checked", pending=[])
+        logger.info("Reusing cached dense grids from %s", cache_resolution.features_dir)
+        return CachedGridSource(cache_resolution.features_dir)
 
+    def _encode(
+        self,
+        cache_resolution: FeatureCacheResolution | None,
+        out_root: Path,
+        *,
+        patch_size: tuple[int, int],
+        dtype: str,
+    ) -> None:
+        """Encode the images ``cache_resolution`` lacks (every image without a cache) into
+        ``out_root``, and commit them to the cache entry, whose lock the caller holds."""
+        geometry = compute_dense_geometry(target_size=self._target_size, patch_size=patch_size)
         records = list(self._images)
         # Resume: encode only the images absent from the cache (the missing set comes from
         # the shared FeatureCacheResolution contract — no inline missing-logic). Present
@@ -239,11 +257,11 @@ class _DenseImageExtractor:
             records = [record for record in records if record.sample_id in wanted]
         progress.report("soma.checked", pending=[record.sample_id for record in records])
         if cache_resolution is not None and not records:
-            return CachedGridSource(payload_dir)
+            return
 
         with _dense_extract_lock():
             model = Model.from_preset(self._encoder.name, **self._encoder.params)
-            execution = self._embed_execution(out_root, dtype=dense_dtype)
+            execution = self._embed_execution(out_root, dtype=dtype)
             logger.info(
                 "Encoding %d tiles into dense grids with '%s' at target_size=%s, patch=%s -> grid %s",
                 len(records),
@@ -271,12 +289,11 @@ class _DenseImageExtractor:
                 int(artifacts[0].feature_dim),
                 validate_payloads=self._cache.validate_payloads,
             )
-            cache_resolution = record_sample_identity_signatures(
+            record_sample_identity_signatures(
                 cache_resolution,
                 [record.sample_id for record in records],
                 validate_payloads=self._cache.validate_payloads,
             )
-        return CachedGridSource(payload_dir)
 
     def _embed_execution(self, out_root: Path, *, dtype: str) -> ExecutionOptions:
         """The execution handed to :meth:`slide2vec.Model.embed_images_dense`.

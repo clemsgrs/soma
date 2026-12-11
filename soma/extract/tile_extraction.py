@@ -16,12 +16,14 @@ and progress all live upstream.
 
 from __future__ import annotations
 
+import functools
 import logging
 from pathlib import Path
 
 from slide2vec import ExecutionOptions, ImageSpec, Model
 
 from soma.extract.cache import (
+    FeatureCacheResolution,
     FeatureIdentityCheck,
     commit_extracted_samples,
     invalidate_sample_identities,
@@ -31,6 +33,7 @@ from soma.extract.cache import (
 )
 from soma.extract import progress
 from soma.extract.cache.compute_key import resolved_output_variant
+from soma.extract.cache.lock import entry_lock
 from soma.extract.cache.options import CacheOptions
 from soma.models.encoders import EncoderLeaf
 from soma.data.manifests import ImageEntry, ImageManifest
@@ -116,7 +119,8 @@ class _TileFeatureExtractor:
                 self._embed(records, out_root=feature_dir, dtype=dtype)
             return CachedSetSource(feature_dir)
 
-        cache_resolution = resolve_image_cache(
+        resolve = functools.partial(
+            resolve_image_cache,
             cache_root=resolve_cache_root(self._cache, feature_dir=feature_dir),
             images=self._images,
             tile_encoder_name=self._encoder.name,
@@ -126,14 +130,25 @@ class _TileFeatureExtractor:
             validate_payloads=self._cache.validate_payloads,
             feature_identity=self._feature_identity_check(feature_dir, dtype=dtype),
         )
-        if cache_resolution.complete:
-            progress.report("soma.checked", pending=[])
-            logger.info(
-                "Reusing cached tile features from %s",
-                cache_resolution.features_dir,
-            )
-            return CachedSetSource(cache_resolution.features_dir)
+        # Check first; lock the entry only to write it (ADR 0032).
+        cache_resolution = resolve(check_only=True)
+        if not cache_resolution.complete:
+            with entry_lock(cache_resolution.cache_dir, kind="image"):
+                cache_resolution = resolve()
+                if not cache_resolution.complete:
+                    return self._populate(cache_resolution, records, dtype=dtype)
+        progress.report("soma.checked", pending=[])
+        logger.info(
+            "Reusing cached tile features from %s",
+            cache_resolution.features_dir,
+        )
+        return CachedSetSource(cache_resolution.features_dir)
 
+    def _populate(
+        self, cache_resolution: FeatureCacheResolution, records: list[ImageEntry], *, dtype: str
+    ) -> CachedSetSource:
+        """Encode the images the cache entry lacks and commit them; the caller holds the
+        entry's lock."""
         missing = set(cache_resolution.missing_sample_ids())
         pending_ids = [record.sample_id for record in records if record.sample_id in missing]
         progress.report("soma.checked", pending=pending_ids)

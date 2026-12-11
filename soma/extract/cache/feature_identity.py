@@ -125,6 +125,7 @@ def stale_features_reason(
     metadata_path: Path,
     existing: dict[str, Any],
     check: FeatureIdentityCheck,
+    check_only: bool = False,
 ) -> str | None:
     """Verify the recorded identity of an existing cache against the current one.
 
@@ -132,6 +133,11 @@ def stale_features_reason(
     why the whole cache must be extracted again. Raises
     :class:`CacheFeatureIdentityMismatch` when the recorded identity differs from the
     current one, or cannot be verified, and ``check`` does not ask to extract again.
+
+    ``check_only`` writes nothing, warns of nothing and raises nothing: a cache whose
+    record needs a write, or that the check would refuse or extract again, returns a
+    reason. A record last verified with another slide2vec version returns one too,
+    before the comparison loads the encoder.
     """
     installed = slide2vec.__version__
     record = existing.get(FEATURE_IDENTITY_METADATA_KEY)
@@ -143,6 +149,8 @@ def stale_features_reason(
             return f"extraction was interrupted under slide2vec {record.get('slide2vec_version')}"
         return None
     if record is None:
+        if check_only:
+            return "no recorded feature identity"
         # ROI grids sit one directory down, under their slide.
         if not any(features_dir.rglob("*.pt")):
             # Nothing to verify: an empty cache starts a record like a new one.
@@ -167,12 +175,14 @@ def stale_features_reason(
     # Both sides name the launched script's code as the launch does (``_launch_code``).
     identity = _launch_identity(record["identity"])
     # Every hit: the encoder's code is read from the registry, without building it.
-    code_reason = _changed_code_reason(cache_dir=cache_dir, identity=identity, check=check)
+    code_reason = _changed_code_reason(cache_dir=cache_dir, identity=identity, check=check, quiet=check_only)
     if code_reason is not None:
         return code_reason
     verified_version = record.get("slide2vec_version")
     if verified_version == installed:
         return None
+    if check_only:
+        return f"last verified with slide2vec {verified_version}"
     differing = check.differing(identity)
     if not differing:
         # Verified against the installed slide2vec: record that, so the next hit skips
@@ -196,9 +206,12 @@ def stale_features_reason(
     return _refuse(message, check=check, reason="feature identity changed")
 
 
-def _refuse(message: str, *, check: FeatureIdentityCheck, reason: str) -> str:
+def _refuse(message: str, *, check: FeatureIdentityCheck, reason: str, quiet: bool = False) -> str:
     """Follow ``cache.on_identity_mismatch`` for a cache whose features cannot be reused:
-    return ``reason`` (extract the cache again) under ``reextract``, raise otherwise."""
+    return ``reason`` (extract the cache again) under ``reextract``, raise otherwise.
+    ``quiet`` returns ``reason`` either way, without a warning."""
+    if quiet:
+        return reason
     if check.on_mismatch == "reextract":
         logger.warning("%s Extracting the cache again (cache.on_identity_mismatch).", message)
         return reason
@@ -260,11 +273,12 @@ def _launch_identity(identity: dict[str, Any]) -> dict[str, Any]:
 
 
 def _changed_code_reason(
-    *, cache_dir: Path, identity: dict[str, Any], check: FeatureIdentityCheck
+    *, cache_dir: Path, identity: dict[str, Any], check: FeatureIdentityCheck, quiet: bool = False
 ) -> str | None:
     """Compare the encoder code a cache records with the code registered now.
 
-    Returns None when they match, and otherwise follows ``cache.on_identity_mismatch``.
+    Returns None when they match, and otherwise follows ``cache.on_identity_mismatch``
+    (``quiet``: returns the reason, see :func:`_refuse`).
     """
     current = _current_code(check.encoder)
     for field, _, label, code in current:
@@ -275,10 +289,12 @@ def _changed_code_reason(
                 f"{_describe_code(code)}. Reusing or completing the cache would mix "
                 "features of the two."
             )
-            return _refuse(message, check=check, reason="encoder code changed")
+            return _refuse(message, check=check, reason="encoder code changed", quiet=quiet)
     missing = [field for field, _, _, _ in current if field not in identity]
     if missing:
-        return _refuse(_predates_message(cache_dir, missing), check=check, reason="unverifiable encoder code")
+        return _refuse(
+            _predates_message(cache_dir, missing), check=check, reason="unverifiable encoder code", quiet=quiet
+        )
     for _, name, _, code in current:
         if code.get("fingerprint") is None and name not in _UNFINGERPRINTED_WARNED:
             _UNFINGERPRINTED_WARNED.add(name)
