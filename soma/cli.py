@@ -1222,13 +1222,12 @@ def _evaluation_grid_targets(args: argparse.Namespace, predictions):
         source = LabelMapSource.from_manifests(
             annotations,
             ImageManifest.from_csv(args.cohort),
-            size=(0, 0),
             backend=args.mask_backend or predictions.mask_backend,
             image_backend=args.backend or predictions.backend,
         )
     elif isinstance(predictions, LabelMapPredictions):
         first = predictions[predictions.sample_ids[0]] if predictions.sample_ids else None
-        size = (0, 0) if first is None else tuple(int(v) for v in first.shape)
+        size = None if first is None else tuple(int(v) for v in first.shape)
         source = LabelMapSource.from_manifests(annotations, size=size)
     else:
         source = PointSource.from_manifest(annotations)

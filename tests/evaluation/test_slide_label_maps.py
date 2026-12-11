@@ -79,7 +79,6 @@ def slide_targets(records: str) -> LabelMapSource:
     return LabelMapSource.from_manifests(
         AnnotationManifest.from_csv(records),
         ImageManifest.from_csv(records),
-        size=(0, 0),
         backend="tifffile",
         image_backend="tifffile",
     )
@@ -456,7 +455,7 @@ def score(name, num_workers=0):
     records = str(tmp / f"{name}.csv")
     targets = LabelMapSource.from_manifests(
         AnnotationManifest.from_csv(records), ImageManifest.from_csv(records),
-        size=(0, 0), backend="tifffile", image_backend="tifffile",
+        backend="tifffile", image_backend="tifffile",
     )
     return soma.evaluate(SlideLabelMaps(tmp / name, num_workers=num_workers), targets)
 
