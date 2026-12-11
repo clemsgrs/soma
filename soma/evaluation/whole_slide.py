@@ -877,17 +877,23 @@ def _predicted_tiles(
                 # next bundle is decoded.
                 yield batch_origins, (torch.softmax(o.logits.float(), dim=1).cpu().numpy() for o in results)
             continue
-        if ensemble:
-            mean = mean_softmax(results)
-            (written,) = classes
-            maps = [_planes(mean.argmax(dim=1).to(torch.uint8).cpu().numpy(), mean.float(), written)]
-        else:
-            maps = []
-            for head, output, written in zip(heads, results, classes, strict=True):
-                logits = output.logits.float()
-                softmax = torch.softmax(logits, dim=1) if written else None
-                maps.append(_planes(head.postprocess(logits)["prediction"], softmax, written))
-        yield batch_origins, maps
+        yield batch_origins, _picked_planes(heads, results, classes, ensemble=ensemble)
+
+
+def _picked_planes(heads, results, classes: Sequence[Sequence[int]], *, ensemble: bool) -> list[np.ndarray]:
+    """One batch's pick-one planes (:func:`_planes`), one array per map, on the host. The
+    device tensors they come from die when this returns, so none is held while the next
+    batch is decoded."""
+    if ensemble:
+        mean = mean_softmax(results)
+        (written,) = classes
+        return [_planes(mean.argmax(dim=1).to(torch.uint8).cpu().numpy(), mean.float(), written)]
+    maps = []
+    for head, output, written in zip(heads, results, classes, strict=True):
+        logits = output.logits.float()
+        softmax = torch.softmax(logits, dim=1) if written else None
+        maps.append(_planes(head.postprocess(logits)["prediction"], softmax, written))
+    return maps
 
 
 def _planes(labels, softmax: torch.Tensor | None, written: Sequence[int]) -> np.ndarray:
