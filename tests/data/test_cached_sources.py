@@ -195,6 +195,17 @@ def test_label_map_source_reads_flat_masks_from_manifests(tmp_path: Path) -> Non
     check_target_source(source)
 
 
+def test_label_map_source_without_a_size_lists_its_rasters_and_refuses_to_load(tmp_path: Path) -> None:
+    Image.fromarray(np.zeros((2, 3), dtype=np.uint8)).save(tmp_path / "a.png")
+    frame = pd.DataFrame({"sample_id": ["a"], "label_mask_path": [tmp_path / "a.png"]})
+    source = LabelMapSource.from_manifests(AnnotationManifest.from_frame(frame))
+    assert source.sample_ids == ["a"]
+    assert source.entries["a"].label_mask_path == tmp_path / "a.png"
+    for sized in (source, source.subset(["a"])):
+        with pytest.raises(ValueError, match=r"has no size.*size=\(height, width\)"):
+            sized.load("a")
+
+
 def test_point_source_reads_points_and_ignore_masks(tmp_path: Path) -> None:
     pd.DataFrame({"x": [10, 20], "y": [5, 6], "class": [0, 1]}).to_csv(
         tmp_path / "a.csv", index=False

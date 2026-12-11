@@ -186,6 +186,11 @@ class LabelMapSource:
     :func:`resolve_class_scheme`) folds the dataset's raw vocabulary onto class indices.
     ``mask_vocabulary`` is the label vocabulary hs2p reads spacing-aware masks against;
     flat masks need none.
+
+    ``size`` is the ``(height, width)`` of the map :meth:`load` returns. A source built
+    without it lists its rasters but refuses :meth:`load`. That is enough to score
+    :class:`~soma.evaluation.SlideLabelMaps`, which reads each raster in windows on the
+    predicted map's grid.
     """
 
     target_kind = "label_map"
@@ -194,7 +199,7 @@ class LabelMapSource:
         self,
         entries: Mapping[str, LabelMapEntry] | Sequence[LabelMapEntry],
         *,
-        size: tuple[int, int],
+        size: tuple[int, int] | None = None,
         mask_vocabulary: Mapping[str, int | list[int]] | None = None,
         label_remap: np.ndarray | None = None,
         spacing_um: float | None = None,
@@ -206,7 +211,10 @@ class LabelMapSource:
         if not isinstance(entries, Mapping):
             entries = {entry.sample_id: entry for entry in entries}
         self._entries: dict[str, LabelMapEntry] = dict(entries)
-        self._height, self._width = (int(v) for v in size)
+        self._size: tuple[int, int] | None = None
+        if size is not None:
+            height, width = (int(v) for v in size)
+            self._size = (height, width)
         self._mask_vocabulary = None if mask_vocabulary is None else dict(mask_vocabulary)
         self._label_remap = _check_remap(label_remap)
         self._spacing_um = None if spacing_um is None else float(spacing_um)
@@ -219,7 +227,7 @@ class LabelMapSource:
         """The same source restricted to ``sample_ids`` (e.g. one split's targets)."""
         return LabelMapSource(
             {sid: _get(self._entries, sid) for sid in map(str, sample_ids)},
-            size=(self._height, self._width),
+            size=self._size,
             mask_vocabulary=self._mask_vocabulary,
             label_remap=self._label_remap,
             spacing_um=self._spacing_um,
@@ -276,6 +284,12 @@ class LabelMapSource:
         entry = self._entries.get(sample_id)
         if entry is None:
             raise _unknown(sample_id, self._entries)
+        if self._size is None:
+            raise ValueError(
+                "this LabelMapSource has no size, so it cannot load a label map; build it "
+                "with size=(height, width)"
+            )
+        height, width = self._size
         try:
             array = read_mask_at_spacing(
                 entry.label_mask_path,
@@ -289,7 +303,7 @@ class LabelMapSource:
                     if self._spacing_um is not None
                     else None
                 ),
-                size=(self._width, self._height),
+                size=(width, height),
                 reference_path=entry.reference_path,
                 reference_backend=self._image_backend,
                 spacing_at_level_0=entry.spacing_at_level_0,

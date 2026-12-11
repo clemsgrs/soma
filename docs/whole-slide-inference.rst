@@ -723,7 +723,6 @@ of label TIFFs, and :func:`soma.evaluate` scores it against a
    targets = LabelMapSource.from_manifests(
        AnnotationManifest.from_csv("dataset.csv"),
        ImageManifest.from_csv("dataset.csv"),  # aligns each raster to its slide
-       size=(0, 0),
        backend=maps.mask_backend,
        image_backend=maps.backend,
    )
@@ -754,7 +753,7 @@ raster at another resolution to the slide, and reads it at the map's spacing.
 The class scheme is the one each map records from its bundle's head: the raw
 annotation values of each class, the raw values to ignore, and the vocabulary
 the raster is read with, as in training. The class scheme, spacing and size of
-the target source are not used.
+the target source are not used, so the source needs no ``size``.
 
 - A pixel whose annotation value is ignored is not scored.
 - An annotated pixel of class ``c`` that was not predicted (value 0 in the map)

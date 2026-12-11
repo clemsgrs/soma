@@ -52,10 +52,10 @@ class SlideLabelMaps:
     Pass the handle to :func:`soma.evaluate` with a :class:`~soma.data.LabelMapSource` of
     the slides' annotation rasters, aligned to the slides (built with an
     :class:`~soma.data.ImageManifest`). Only the source's rasters, slides and backends are
-    used: the class scheme comes from the maps. ``window_px`` is the side of the window
-    both rasters are read in, rounded down to a whole number of tile strides; it bounds
-    the memory a slide takes, not the scores. A window with no annotated pixel is not read
-    from the map.
+    used: the class scheme comes from the maps, and the source needs no ``size``.
+    ``window_px`` is the side of the window both rasters are read in, rounded down to a
+    whole number of tile strides; it bounds the memory a slide takes, not the scores. A
+    window with no annotated pixel is not read from the map.
 
     ``num_workers`` is the number of worker processes that score the slides, one slide at
     a time each; 0 scores them in the main process. Like ``window_px``, it changes the
