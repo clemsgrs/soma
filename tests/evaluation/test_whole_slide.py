@@ -22,6 +22,7 @@ from soma.data.manifests import ImageEntry
 from soma.evaluation.whole_slide import (
     DealtTileOutputs,
     DeviceTileOutputs,
+    ProbabilityMap,
     SlideFrame,
     SlideTiles,
     TileBatch,
@@ -219,12 +220,14 @@ def sha256(path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+@pytest.mark.parametrize("classes", [(), (2, 0)], ids=["labels", "probabilities"])
 @pytest.mark.parametrize(
     ("stitch", "ensemble"),
     [("pick_one", False), ("average", False), ("pick_one", True), ("average", True)],
     ids=["pick_one", "average", "ensemble-pick_one", "ensemble-average"],
 )
-def test_a_seam_holding_no_model_writes_the_maps_one_device_writes(tmp_path, stitch, ensemble):
+def test_a_seam_holding_no_model_writes_the_maps_one_device_writes(tmp_path, stitch, ensemble, classes):
+    """The label maps and, with ``classes``, the probability maps of those classes."""
     slide = write_slide(tmp_path / "s1.tif", blocky(120, 150))
     bundles = [save_bundle(tmp_path / name / "bundle", seed=seed) for name, seed in (("a", 0), ("b", 1))]
     tiles = SlideTiles(
@@ -239,6 +242,10 @@ def test_a_seam_holding_no_model_writes_the_maps_one_device_writes(tmp_path, sti
     def maps(outputs, directory):
         paths = [tmp_path / directory / f"{k}.tif" for k in range(1 if ensemble else 2)]
         paths[0].parent.mkdir()
+        probabilities = [
+            [ProbabilityMap(k, path.with_suffix(f".class-{k}.tif"), {"class_index": k}) for k in classes]
+            for path in paths
+        ]
         fractions = predict_slide_label_maps(
             outputs,
             tiles=tiles,
@@ -248,8 +255,11 @@ def test_a_seam_holding_no_model_writes_the_maps_one_device_writes(tmp_path, sti
             ensemble=ensemble,
             stitch=stitch,
             batch_size=5,
+            probabilities=probabilities,
         )
-        return [sha256(path) for path in paths], fractions
+        files = sorted((tmp_path / directory).iterdir())
+        assert len(files) == len(paths) * (1 + len(classes))
+        return [(path.name, sha256(path)) for path in files], fractions
 
     written = maps(on_device, "device")
 

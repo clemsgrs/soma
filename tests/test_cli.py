@@ -1088,6 +1088,7 @@ def _refused_predict(config: Path, capsys) -> str:
         ("ensemble", True, "predict.ensemble: true is refused for set-shape bundles"),
         ("stitch", "average", "predict.stitch combines the tiles of a whole-slide label map"),
         ("restrict_to_mask", True, "predict.restrict_to_mask applies to the label maps of segmentation bundles"),
+        ("probabilities", "all", "predict.probabilities writes the probability maps of segmentation bundles"),
         ("split", "tiles", "predict.split deals the tiles of one slide across devices"),
     ],
 )

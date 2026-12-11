@@ -8,6 +8,10 @@ cuts larger slides with the same discs into hs2p's slide grid, runs the bundle o
 tile behind its frozen encoder stage, and writes one label TIFF per slide. ``soma
 evaluate`` scores the maps against the slides' annotation rasters.
 
+The slides are predicted again with ``predict.probabilities: all``: each label map gets
+one probability map per class beside it, and ``soma evaluate`` scores the directory as
+before, also once the probability maps are deleted.
+
 The same slides are predicted again with ``predict.stitch: average``: each map pixel is
 the argmax of the Hann-weighted mean softmax of the tiles that cover it. Then they are
 predicted with the annotation rasters as their masks, with and without
@@ -279,6 +283,83 @@ def test_predict_writes_a_label_tiff_per_slide_from_a_trained_bundle(
     in_workers = json.loads((tmp_path / "workers.json").read_text())
     artifact.check_equal("evaluate_workers/metrics", in_workers["metrics"], scored["metrics"])
     artifact.check_equal("evaluate_workers/per_sample", in_workers["per_sample"] == scored["per_sample"], True)
+
+    # predict.probabilities: all writes, beside each label map, one probability map per
+    # class: the label map's size, tile size, spacing and pyramid, uint8 values p x 255,
+    # and metadata that names the class and the label map. The label maps are those of the
+    # first run, byte for byte. soma evaluate scores the directory as the first run's, and
+    # still does once its probability maps are deleted.
+    probing = {**config, "predict": {**config["predict"], "output_dir": "probabilities", "probabilities": "all"}}
+    (tmp_path / "probabilities.yaml").write_text(yaml.safe_dump(probing, sort_keys=False))
+    soma_main(["predict", "probabilities.yaml"])
+    probabilities_dir = tmp_path / "probabilities"
+    probed_plan = yaml.safe_load((probabilities_dir / "plan.yaml").read_text())
+    artifact.check_equal("probabilities/plan/probabilities", probed_plan["predict"]["probabilities"], "all")
+    probed = pd.read_parquet(probabilities_dir / "index.parquet")
+    artifact.check_equal("probabilities/index/sample_ids", list(probed.sample_id), ["slide0", "slide1"])
+    shared_keys = (
+        "sample_id", "ensemble", "read_spacing_um", "tile_size_px", "overlap", "stitch", "restrict_to_mask", "bundles"
+    )
+    for row in probed.itertuples():
+        sid = row.sample_id
+        label_path = probabilities_dir / row.path
+        artifact.check_equal(f"probabilities/{sid}/label_map_unchanged", sha256(label_path) == sha256(output_dir / row.path), True)
+        with tifffile.TiffFile(label_path) as tiff:
+            label_page = tiff.pages[0]
+            label_layout = (label_page.shape, label_page.tilelength, label_page.tilewidth, label_page.resolution)
+            label_levels = [level.shape for level in tiff.series[0].levels]
+            label_metadata = json.loads(label_page.description)
+        paths = json.loads(row.probability_paths)
+        # The bundle's directory is named after the run's, which is new in each session.
+        directory, label_file = row.path.split("/")
+        expected_paths = {f"class_{k}": f"{directory}/{sid}.class-{k}.tif" for k in range(3)}
+        artifact.check_equal(f"probabilities/{sid}/paths", paths == expected_paths, True)
+        record = json.loads(label_path.with_suffix(".json").read_text())
+        artifact.check_equal(
+            f"probabilities/{sid}/record", record["probabilities"], {f"class_{k}": f"{sid}.class-{k}.tif" for k in range(3)}
+        )
+        stack = []
+        for k, (name, relative) in enumerate(paths.items()):
+            with tifffile.TiffFile(probabilities_dir / relative) as tiff:
+                page = tiff.pages[0]
+                layout = (page.shape, page.tilelength, page.tilewidth, page.resolution)
+                levels = [level.shape for level in tiff.series[0].levels]
+                metadata = json.loads(page.description)
+                stack.append(page.asarray())
+            artifact.check_equal(f"probabilities/{sid}/class_{k}/dtype", str(stack[-1].dtype), "uint8")
+            artifact.check_equal(f"probabilities/{sid}/class_{k}/shape", list(stack[-1].shape), list(truths[sid].shape))
+            artifact.check_equal(f"probabilities/{sid}/class_{k}/layout_as_label_map", layout == label_layout, True)
+            artifact.check_equal(f"probabilities/{sid}/class_{k}/levels_as_label_map", levels == label_levels, True)
+            artifact.check_equal(
+                f"probabilities/{sid}/class_{k}/metadata",
+                {key: metadata[key] for key in ("kind", "class", "class_index", "scale", "label_map")},
+                {"kind": "class_probability", "class": name, "class_index": k, "scale": 255, "label_map": label_file},
+            )
+            artifact.check_equal(
+                f"probabilities/{sid}/class_{k}/metadata_as_label_map",
+                {key: metadata[key] for key in shared_keys} == {key: label_metadata[key] for key in shared_keys},
+                True,
+            )
+        # Where one class map holds the highest value, that class is the label map's; the
+        # three values of a pixel add up to 255 within 1.5.
+        stack = np.stack(stack)
+        unique = (stack == stack.max(axis=0)).sum(axis=0) == 1
+        agree = stack.argmax(axis=0)[unique] == label_maps[sid][unique].astype(int) - 1
+        artifact.check_equal(f"probabilities/{sid}/argmax_is_the_label", bool(agree.all()), True)
+        artifact.check_at_least(f"probabilities/{sid}/unique_top_fraction", float(unique.mean()), 0.9)
+        artifact.check_at_most(f"probabilities/{sid}/sum_error", float(np.abs(stack.astype(int).sum(axis=0) - 255).max()), 1.5)
+    for name, label in (("with_maps", "probabilities"), ("maps_deleted", "probabilities_deleted")):
+        if name == "maps_deleted":
+            for path in sorted(probabilities_dir.glob("*/*.class-*.tif")):
+                path.unlink()
+        soma_main(
+            ["evaluate", "probabilities", "--cohort", "slides.csv", "--metrics", "mean_dice",
+             "dataset_global_mean_dice", "--out", f"{label}.json"]
+        )
+        rescored = json.loads((tmp_path / f"{label}.json").read_text())
+        artifact.check_equal(f"probabilities/evaluate_{name}/metrics", rescored["metrics"], scored["metrics"])
+        artifact.check_equal(f"probabilities/evaluate_{name}/per_sample", rescored["per_sample"] == scored["per_sample"], True)
+    artifact.check_equal("probabilities/maps_deleted", sorted(probabilities_dir.glob("*/*.class-*.tif")), [])
 
     # stitch: average over the same tiles: as many tiles are encoded, every pixel is
     # predicted, the maps score as well, and the stitch is recorded in the plan and the maps.

@@ -47,6 +47,7 @@ Write a config with three sections:
      ensemble: false
      stitch: pick_one              # or average (segmentation only)
      restrict_to_mask: false       # true: 0 outside the mask (segmentation only)
+     probabilities: null           # or all, or a list of classes (segmentation only)
      batch_size: 8
      num_workers: 8
      devices: null                 # or [0, 1]: one process per GPU
@@ -116,6 +117,11 @@ working directory. The keys:
        label map is 0 at every pixel outside the slide's mask. It is for
        segmentation only, and every slide needs a ``mask_path``. See
        :ref:`whole-slide-restrict`.
+   * - ``predict.probabilities``
+     - ``null`` (default): no probability map. ``all``: one probability map
+       per class, beside each label map. A list of class names: those classes
+       only. It is for segmentation only. See
+       :ref:`whole-slide-probability-maps`.
    * - ``predict.batch_size``
      - Tiles per forward pass (default 8). A relaunch may change it (see
        :ref:`whole-slide-plan`).
@@ -204,8 +210,9 @@ The plan
 The plan is a config too: ``soma predict <output_dir>/plan.yaml`` replays it.
 
 A slide is done when its record, ``<sample_id>.json``, exists, parses and names
-a file that exists. A launch predicts only the slides that are not done, so a
-stopped prediction resumes when you launch it again.
+a file that exists, and every probability map that it names exists (see
+:ref:`whole-slide-probability-maps`). A launch predicts only the slides that are
+not done, so a stopped prediction resumes when you launch it again.
 
 A launch into an existing output directory is refused when:
 
@@ -560,6 +567,105 @@ the map:
        overview = tiff.series[0].levels[-1].asarray()  # the coarsest level
 
    classes = overview.astype(int) - 1  # -1 where nothing was predicted
+
+.. _whole-slide-probability-maps:
+
+Probability maps (segmentation)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A label map keeps the class of each pixel, not the probabilities behind it. To
+keep them too, set ``predict.probabilities``. Use them to choose a threshold
+after prediction, to estimate a soft area, or to combine runs offline.
+
+- ``all`` writes the probability map of every class of the head. With several
+  bundles and no ensemble, that is each bundle's own classes.
+- A list of class names, such as ``[tumour, stroma]``, writes those classes
+  only. Each map costs memory and time (see :ref:`whole-slide-cost`), so list
+  the classes you need. A class named ``all`` is asked for as the list
+  ``[all]``.
+
+In Python, pass ``probabilities="all"`` or a list to
+:func:`soma.predict_slides`.
+
+Each directory that gets a slide's label map also gets
+``<sample_id>.class-<k>.tif`` for each class written. ``k`` is the class index
+of the head, from 0: the class stored as ``k + 1`` in the label map.
+
+- The map has the width, height, tile size, spacing and pyramid of the label
+  map.
+- Its values are uint8: ``p × 255`` rounded to the nearest integer, so
+  ``p = value / 255``.
+- Each coarser level keeps every other pixel of the level below, as in the
+  label map. So the coarser levels are subsampled, not averaged.
+- A pixel that is 0 in the label map is 0 in every probability map: no kept
+  tile contributed it, or, with ``predict.restrict_to_mask: true``, it is
+  outside the mask. The label map says which pixels were predicted. A slide
+  with no kept tile gets probability maps of zeros.
+
+``p`` is the softmax of the head's logits. With ``ensemble: true``, it is the
+mean softmax of the bundles. With ``stitch: pick_one``, a pixel takes the
+probabilities of the tile it is taken from. With ``stitch: average``, it takes
+the Hann-weighted mean softmax of every kept tile that covers it: the values
+the label map takes its argmax from.
+
+The label map does not change when the probability maps are on. With one bundle
+and pick one, it is the head's own prediction, which is the argmax of the
+softmax for soma's segmentation heads. Rounding to uint8 can make the two
+highest classes of a pixel equal in the probability maps: the label map then
+says which one is higher. With every class written, the values of a predicted
+pixel add up to 255, within half the number of classes.
+
+With ``predict.split: tiles``, the maps are byte for byte those of one device
+on CPU devices, as the label maps are (see :ref:`whole-slide-devices`). With
+``cohort.fold: bundle``, a slide gets probability maps only in the directories
+of the bundles that predict it.
+
+The description of the first page holds a JSON record:
+
+- ``kind``: ``class_probability``;
+- ``class`` and ``class_index``: the class name and ``k``;
+- ``scale``: 255, the value of ``p = 1``;
+- ``label_map``: the file name of the label TIFF;
+- ``sample_id``, ``ensemble``, ``read_spacing_um``, ``tile_size_px``,
+  ``overlap``, ``stitch``, ``restrict_to_mask`` and ``bundles``, as in the
+  label map.
+
+The slide's record maps each class written to its file, in class order, such
+as ``"probabilities": {"tumour": "slide-01.class-1.tif"}``, and
+``index.parquet`` gives the paths in ``probability_paths`` (see
+:ref:`whole-slide-prediction-outputs`). A slide is done once its label map and
+all its probability maps are written, so a relaunch predicts a slide again when
+its record names a probability map that is missing. ``soma evaluate`` reads the
+label maps only: a directory scores the same with probability maps, and still
+scores after you delete them to free disk space.
+
+These are refused before any slide is predicted:
+
+- ``predict.probabilities`` with detection bundles;
+- a class name that a bundle does not have (the error lists the bundle's
+  classes), or a name given twice. The names are the classes of the bundle's
+  head: a bundle that records no class names calls them ``class_0``,
+  ``class_1``, and so on. With several bundles and no ensemble, a listed class
+  must be a class of every bundle;
+- an empty list: leave the key out instead;
+- any other value than ``null``, ``all`` or a list of class names;
+- a cohort where a slide's id is another slide's id followed by
+  ``.class-<integer>``, such as ``X`` and ``X.class-0``: both would write
+  ``X.class-0.tif``. The error names the two slides.
+
+Any TIFF library reads a probability map:
+
+.. code-block:: python
+
+   import json
+
+   import tifffile
+
+   with tifffile.TiffFile("predictions/beetle-test/fold_0/slide-01.class-1.tif") as tiff:
+       metadata = json.loads(tiff.pages[0].description)
+       overview = tiff.series[0].levels[-1].asarray()  # the coarsest level
+
+   probability = overview / metadata["scale"]
 
 .. _whole-slide-points:
 
@@ -966,6 +1072,17 @@ One slide of 92,819 × 45,702 px, with 10,117 kept tiles:
 
 Detection, ensembles, several bundles and slides resampled from a finer level
 were not measured.
+
+**Probability maps** (``predict.probabilities``). Each probability map is a
+full-size map of its own. hs2p's writer holds the map's 2× level in memory,
+about 0.3 of the raw map, so each class written adds that much to the peak
+memory: about 1.2 GiB per class on the slide above, and about 6 GiB per class
+on the largest slide. Each map also adds one writer pass over the whole map.
+For the label map alone, writing took 1% of the time on the slide above and
+23% on the largest slide. Probability maps compress much less well than label
+maps, which are about 80 times smaller than the raw map. These are estimates
+from the label maps' numbers. To save memory and time, list only the classes
+you need.
 
 **Averaging** (``stitch: average``) also holds, for each map, float32 sums over
 one tile's height of rows and the map's whole width, one plane per class:

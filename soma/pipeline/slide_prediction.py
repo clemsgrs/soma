@@ -9,6 +9,7 @@ A prediction config has three sections::
       ensemble: false
       stitch: pick_one            # or average (segmentation only)
       restrict_to_mask: false     # true: 0 outside the mask (segmentation only)
+      probabilities: null         # or all, or a list of class names (segmentation only)
       batch_size: 8
       num_workers: 0
       devices: [0, 1]
@@ -34,11 +35,12 @@ The output directory holds ``plan.yaml``, ``provenance.json`` (versions and bund
 identities), one directory per bundle (``ensemble`` with ``ensemble: true``) with one
 prediction file and one record (``<sample_id>.json``) per slide it predicts, and
 ``index.parquet``, assembled from the records at the end. A segmentation bundle writes a
-label TIFF per slide (:mod:`soma.evaluation.whole_slide`), a detection bundle a points parquet
+label TIFF per slide (:mod:`soma.evaluation.whole_slide`), and with ``probabilities`` a
+probability map per class beside it; a detection bundle writes a points parquet
 (:mod:`soma.evaluation.whole_slide_points`). A slide is done when each of its records
-exists and parses; a relaunch predicts the others only. A relaunch may change
-``devices``, ``num_workers``, ``split`` and ``batch_size``; each record holds the
-``batch_size`` its slide was predicted with.
+exists, parses and names files that exist; a relaunch predicts the others only. A
+relaunch may change ``devices``, ``num_workers``, ``split`` and ``batch_size``; each
+record holds the ``batch_size`` its slide was predicted with.
 
 With ``cohort.fold: bundle`` each bundle predicts the ``subset`` split of its own fold, the
 fold its ``provenance.json`` records, after a check that the fold's assignments in
@@ -53,6 +55,7 @@ import copy
 import hashlib
 import json
 import logging
+import re
 import warnings
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -76,7 +79,16 @@ INDEX_FILENAME = "index.parquet"
 #: The directory of the one map ``ensemble: true`` writes per slide.
 ENSEMBLE_NAME = "ensemble"
 PREDICT_KEYS = (
-    "output_dir", "bundles", "ensemble", "stitch", "restrict_to_mask", "batch_size", "num_workers", "devices", "split"
+    "output_dir",
+    "bundles",
+    "ensemble",
+    "stitch",
+    "restrict_to_mask",
+    "probabilities",
+    "batch_size",
+    "num_workers",
+    "devices",
+    "split",
 )
 COHORT_KEYS = ("records", "splits", "subset", "fold")
 #: The ``cohort.fold`` that gives each bundle the slides of its own fold.
@@ -109,6 +121,7 @@ def predict_slides(
     ensemble: bool = False,
     stitch: str = "pick_one",
     restrict_to_mask: bool = False,
+    probabilities: str | Sequence[str] | None = None,
     batch_size: int = 8,
     num_workers: int = 0,
     devices: Sequence[str | int] | None = None,
@@ -119,9 +132,9 @@ def predict_slides(
     for a segmentation bundle and a points parquet for a detection bundle.
 
     One keyword per config key (see the module docstring for the config): ``output_dir``,
-    ``bundles``, ``ensemble``, ``stitch``, ``restrict_to_mask``, ``batch_size``,
-    ``num_workers``, ``devices`` and ``split`` are the ``predict`` section, ``records``,
-    ``splits``, ``subset`` and ``fold`` the ``cohort`` section, and ``extraction`` the
+    ``bundles``, ``ensemble``, ``stitch``, ``restrict_to_mask``, ``probabilities``,
+    ``batch_size``, ``num_workers``, ``devices`` and ``split`` are the ``predict`` section,
+    ``records``, ``splits``, ``subset`` and ``fold`` the ``cohort`` section, and ``extraction`` the
     ``extraction`` section (a mapping, or a ``slide2vec.PreprocessingConfig``). Relative
     paths resolve against the working directory. ``extraction`` may not set
     ``read_tiles_from`` or ``read_coordinates_from``.
@@ -150,6 +163,20 @@ def predict_slides(
     in-scope pixels that are 0 (0.0 for a slide with none), not of all the map's pixels.
     It is refused for detection bundles and, before any slide is predicted, for a cohort
     with a slide without a ``mask_path``.
+    ``probabilities`` also writes, beside each label map, ``<sample_id>.class-<k>.tif`` for
+    each class written, ``k`` the head's 0-based class index: ``"all"`` for every class of
+    the head (each bundle's own without ``ensemble``), or a list of class names (the head's
+    ``classes``) for those only; ``None``, the default, writes none. A class named ``all``
+    is asked for as ``["all"]``. Each map has the label map's grid, tile size, spacing and
+    pyramid, its coarser levels subsampled, and stores ``p`` as uint8 ``round(p * 255)``:
+    the softmax of the tile a pixel is taken from with ``pick_one``, the Hann-weighted mean
+    softmax with ``average``, the bundles' mean softmax with ``ensemble``. A pixel that is 0
+    in the label map is 0 in every probability map. The label maps do not change. Each map
+    adds a writer, and about 0.3 of the raw map to the peak memory. Refused before any
+    slide is predicted: ``probabilities`` with detection bundles, a class name a bundle does
+    not have or given twice, an empty list, another value, and a cohort where a slide's id
+    is another's followed by ``.class-<integer>``. A slide whose record names a missing
+    probability map is predicted again.
     Detection: each tile keeps the peaks in the region it contributes, lifted to level-0
     pixels, and one per-class NMS over the slide removes the duplicates across seams
     (:mod:`soma.evaluation.whole_slide_points`). The parquet holds every peak above the
@@ -191,9 +218,11 @@ def predict_slides(
     Returns the index of the files, also written as ``index.parquet``: one row per file
     with its ``bundle`` directory, ``sample_id``, ``path`` (relative to ``output_dir``),
     ``width``, ``height``, ``spacing_um``, ``read_spacing_um`` and ``num_tiles``, then
-    ``not_predicted_fraction`` for label maps or ``num_points`` for points. ``width``,
-    ``height`` and ``spacing_um`` are the frame of the file: the map's pixels, or the
-    slide's level 0 for points.
+    ``not_predicted_fraction`` and ``probability_paths`` for label maps, or ``num_points``
+    for points. ``width``, ``height`` and ``spacing_um`` are the frame of the file: the
+    map's pixels, or the slide's level 0 for points. ``probability_paths`` is a JSON
+    object string of each class's probability map, its path relative to ``output_dir``
+    (``"{}"`` without ``probabilities``).
     """
     plan = resolve_slide_prediction(
         output_dir=output_dir,
@@ -205,6 +234,7 @@ def predict_slides(
         ensemble=ensemble,
         stitch=stitch,
         restrict_to_mask=restrict_to_mask,
+        probabilities=probabilities,
         batch_size=batch_size,
         num_workers=num_workers,
         devices=devices,
@@ -261,6 +291,7 @@ def resolve_slide_prediction(
     ensemble=False,
     stitch="pick_one",
     restrict_to_mask=False,
+    probabilities=None,
     batch_size=8,
     num_workers=0,
     devices=None,
@@ -305,6 +336,7 @@ def resolve_slide_prediction(
             "predict.restrict_to_mask applies to segmentation only: it sets the label map to 0 "
             f"outside the mask, and these are {family} bundles. Use predict.restrict_to_mask: false."
         )
+    probabilities = _probabilities(probabilities, family, bundle_dirs)
     tile_px, spacing_um, tolerance = _shared_tile(infos)
     if ensemble:
         _check_ensemble(infos, family)
@@ -326,6 +358,7 @@ def resolve_slide_prediction(
             "ensemble": ensemble,
             "stitch": stitch,
             "restrict_to_mask": restrict_to_mask,
+            "probabilities": probabilities,
             "batch_size": batch_size,
             "num_workers": num_workers,
             "devices": devices,
@@ -338,6 +371,49 @@ def resolve_slide_prediction(
 
 def _absolute(path: str | Path) -> Path:
     return Path(path).expanduser().resolve()
+
+
+#: ``predict.probabilities`` that writes the probability map of every class of a head.
+ALL_CLASSES = "all"
+
+
+def _probabilities(given, family: str, bundle_dirs: Sequence[Path]):
+    """``predict.probabilities`` as the plan stores it: ``None``, ``"all"`` or a list of
+    class names, each a class of every bundle's head, none twice."""
+    if given is None:
+        return None
+    if family != "segmentation":
+        raise ValueError(
+            "predict.probabilities applies to segmentation only: it writes each class's "
+            f"probability map beside the label map, and these are {family} bundles. Remove "
+            "predict.probabilities."
+        )
+    if isinstance(given, str) and given == ALL_CLASSES:
+        return ALL_CLASSES
+    if not isinstance(given, (list, tuple)) or not all(isinstance(name, str) for name in given):
+        hint = f" A class name goes in a list: [{given}]." if isinstance(given, str) else ""
+        raise ValueError(
+            f"predict.probabilities must be null, all or a list of class names, got {given!r}.{hint}"
+        )
+    if not given:
+        raise ValueError(
+            "predict.probabilities is an empty list: omit the key (or set it to null) to write "
+            "no probability map"
+        )
+    repeated = [name for index, name in enumerate(given) if name in given[:index]]
+    if repeated:
+        raise ValueError(f"predict.probabilities names {list(dict.fromkeys(repeated))} more than once")
+    for path in bundle_dirs:
+        # The head's classes: a bundle may record class_names: null, and its head then
+        # names its classes class_0, class_1, ...
+        classes = [str(name) for name in _bundle_head(path).classes]
+        unknown = [name for name in given if name not in classes]
+        if unknown:
+            raise ValueError(
+                f"predict.probabilities names {unknown}, which bundle {path} does not have; its "
+                f"classes are {classes}"
+            )
+    return list(given)
 
 
 def _bundle_dirs(bundles) -> list[Path]:
@@ -661,6 +737,7 @@ def _comparable(plan: Mapping[str, Any]) -> dict[str, Any]:
     # A plan written before these keys predicted with their defaults.
     predict.setdefault("stitch", STITCHES[0])
     predict.setdefault("restrict_to_mask", False)
+    predict.setdefault("probabilities", None)
     return payload
 
 
@@ -753,12 +830,28 @@ def _record_path(output_dir: Path, name: str, sample_id: str) -> Path:
 
 
 def _read_record(path: Path) -> dict[str, Any] | None:
-    """A slide's record, or ``None`` when it is missing or does not parse."""
+    """A slide's record, or ``None`` when it is missing, does not parse or names a file
+    that does not exist. A record written before soma wrote probability maps reads with
+    ``probabilities`` ``{}``. The probability maps it names need not exist: ``soma
+    evaluate`` reads the label map only (see :func:`_done_record`)."""
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(record, dict) or not (path.parent / str(record.get("file", ""))).is_file():
+        return None
+    record.setdefault("probabilities", {})
+    if not isinstance(record["probabilities"], dict):
+        return None
+    return record
+
+
+def _done_record(path: Path) -> dict[str, Any] | None:
+    """A slide's record once the slide is done for ``soma predict``: the record reads
+    (:func:`_read_record`) and every probability map it names exists. ``None`` otherwise:
+    the slide is predicted again."""
+    record = _read_record(path)
+    if record is None or not all((path.parent / str(file)).is_file() for file in record["probabilities"].values()):
         return None
     return record
 
@@ -915,6 +1008,8 @@ def _run(plan: dict[str, Any]) -> pd.DataFrame:
                 f"slide(s) have none: {bare}. Add their mask_path to {plan['cohort']['records']}, "
                 "or set predict.restrict_to_mask: false."
             )
+    if plan["predict"]["probabilities"] is not None:
+        _check_probability_files([entry.sample_id for entry, _ in work], plan["cohort"]["records"])
     _guard_not_a_bundle(output_dir)
     _guard_plan(output_dir, plan)
     identities = _identities(plan)
@@ -929,7 +1024,7 @@ def _run(plan: dict[str, Any]) -> pd.DataFrame:
         entry
         for entry, carriers in work
         if any(
-            _read_record(_record_path(output_dir, name, entry.sample_id)) is None
+            _done_record(_record_path(output_dir, name, entry.sample_id)) is None
             for name in _names_of(plan, names, carriers)
         )
     ]
@@ -943,9 +1038,24 @@ def _run(plan: dict[str, Any]) -> pd.DataFrame:
         _predict_tiles_on_devices(plan, ids, devices)
     elif ids:
         _predict_on_devices(plan, ids, devices)
-    index = _index(output_dir, plan, names, work, _RECORD_FIELDS[_plan_family(plan)])
+    index = _index(output_dir, plan, names, work, _plan_family(plan))
     atomic_write_bytes(output_dir / INDEX_FILENAME, _parquet_bytes(index))
     return index
+
+
+def _check_probability_files(sample_ids: Sequence[str], records: str) -> None:
+    """Refuse a cohort where a slide's id is another's followed by ``.class-<integer>``:
+    the other slide's probability map and this slide's label map would be one file."""
+    present = set(sample_ids)
+    for sample_id in sample_ids:
+        found = re.fullmatch(r"(.*)\.class-\d+", sample_id)
+        if found is not None and found.group(1) in present:
+            raise ValueError(
+                f"predict.probabilities writes the probability maps of slide '{found.group(1)}' "
+                f"as {found.group(1)}.class-<k>.tif, and slides '{found.group(1)}' and "
+                f"'{sample_id}' would then both write {sample_id}.tif. Rename one of them in "
+                f"{records}, or remove predict.probabilities."
+            )
 
 
 def _names_of(plan: Mapping[str, Any], names: Sequence[str], carriers: Sequence[int]) -> list[str]:
@@ -985,26 +1095,29 @@ def _check_spacings(slides, tiling: Mapping[str, Any]) -> None:
             )
 
 
-def _index(output_dir: Path, plan, names: Sequence[str], work, fields: Sequence[str]) -> pd.DataFrame:
+def _index(output_dir: Path, plan, names: Sequence[str], work, family: str) -> pd.DataFrame:
     """One row per output directory and slide it holds: each bundle's slides in
     ``records`` order, bundle after bundle."""
+    fields = _RECORD_FIELDS[family]
     rows = []
     for name in names:
         for entry, carriers in work:
             if name not in _names_of(plan, names, carriers):
                 continue
-            record = _read_record(_record_path(output_dir, name, entry.sample_id))
+            record = _done_record(_record_path(output_dir, name, entry.sample_id))
             if record is None:
                 raise RuntimeError(f"slide '{entry.sample_id}' has no complete record in {output_dir / name}")
-            rows.append(
-                {
-                    "bundle": name,
-                    "sample_id": record["sample_id"],
-                    "path": f"{name}/{record['file']}",
-                    **{key: record[key] for key in fields},
-                }
-            )
-    columns = ["bundle", "sample_id", "path", *fields]
+            row = {
+                "bundle": name,
+                "sample_id": record["sample_id"],
+                "path": f"{name}/{record['file']}",
+                **{key: record[key] for key in fields},
+            }
+            if family == "segmentation":
+                paths = {class_name: f"{name}/{file}" for class_name, file in record["probabilities"].items()}
+                row[PROBABILITY_PATHS] = json.dumps(paths)
+            rows.append(row)
+    columns = ["bundle", "sample_id", "path", *fields, *([PROBABILITY_PATHS] if family == "segmentation" else [])]
     return pd.DataFrame(rows, columns=columns)
 
 
@@ -1013,6 +1126,9 @@ _RECORD_FIELDS = {
     "segmentation": ("width", "height", "spacing_um", "read_spacing_um", "num_tiles", "not_predicted_fraction"),
     "detection": ("width", "height", "spacing_um", "read_spacing_um", "num_tiles", "num_points"),
 }
+#: The last index column of a segmentation plan: a JSON object of each class's
+#: probability map, relative to the output directory.
+PROBABILITY_PATHS = "probability_paths"
 
 
 def _predict_on_devices(plan: dict[str, Any], ids: list[str], devices: Sequence[str]) -> None:
@@ -1119,7 +1235,12 @@ def _predict_slide(plan, outputs, names, identities, entry, output_dir: Path) ->
 
 
 def _write_label_maps(plan, outputs, names, identities, entry, output_dir: Path, *, extraction, tiles, grid) -> None:
-    from soma.evaluation.whole_slide import SlideFrame, predict_slide_label_maps
+    from soma.evaluation.whole_slide import (
+        PROBABILITY_SCALE,
+        ProbabilityMap,
+        SlideFrame,
+        predict_slide_label_maps,
+    )
 
     tiling = extraction.tiling
     frame = SlideFrame.from_grid(
@@ -1142,12 +1263,35 @@ def _write_label_maps(plan, outputs, names, identities, entry, output_dir: Path,
     }
     heads = outputs.heads
     if ensemble:
+        bundles = [identities]
         metadata = [{**shared, **_class_scheme(heads[0]), "bundles": identities}]
     else:
+        bundles = [[identity] for identity in identities]
         metadata = [
             {**shared, **_class_scheme(head), "bundles": [identity]} for head, identity in zip(heads, identities)
         ]
     file = f"{entry.sample_id}.tif"
+    # Each map's probability maps: the class index and name of each class written.
+    written = [_written_classes(head, plan["predict"]["probabilities"]) for head in heads[: len(names)]]
+    probabilities = [
+        [
+            ProbabilityMap(
+                class_index=k,
+                path=output_dir / name / _probability_file(entry.sample_id, k),
+                metadata={
+                    "kind": "class_probability",
+                    "class": class_name,
+                    "class_index": k,
+                    "scale": PROBABILITY_SCALE,
+                    "label_map": file,
+                    **shared,
+                    "bundles": bundle,
+                },
+            )
+            for k, class_name in classes
+        ]
+        for name, classes, bundle in zip(names, written, bundles)
+    ]
     with _mask_scope(entry, extraction, grid, frame) if restricted else nullcontext() as scope:
         fractions = predict_slide_label_maps(
             outputs,
@@ -1159,8 +1303,9 @@ def _write_label_maps(plan, outputs, names, identities, entry, output_dir: Path,
             stitch=plan["predict"]["stitch"],
             batch_size=plan["predict"]["batch_size"],
             scope=scope,
+            probabilities=probabilities,
         )
-    for name, fraction in zip(names, fractions):
+    for name, fraction, classes in zip(names, fractions, written):
         record = {
             "sample_id": entry.sample_id,
             "file": file,
@@ -1171,9 +1316,27 @@ def _write_label_maps(plan, outputs, names, identities, entry, output_dir: Path,
             "num_tiles": len(tiles.origins),
             "not_predicted_fraction": fraction,
             "restrict_to_mask": restricted,
+            "probabilities": {class_name: _probability_file(entry.sample_id, k) for k, class_name in classes},
             "batch_size": plan["predict"]["batch_size"],
         }
         atomic_write_text(_record_path(output_dir, name, entry.sample_id), json.dumps(record, indent=2) + "\n")
+
+
+def _probability_file(sample_id: str, class_index: int) -> str:
+    """The file of a slide's probability map of class ``class_index``."""
+    return f"{sample_id}.class-{int(class_index)}.tif"
+
+
+def _written_classes(head, probabilities) -> list[tuple[int, str]]:
+    """The ``(index, name)`` of each class of ``head`` whose probability map is written, in
+    class order: none for ``None``, every class for ``"all"``, else the classes listed."""
+    names = [str(name) for name in head.classes]
+    if probabilities is None:
+        return []
+    if probabilities == ALL_CLASSES:
+        return list(enumerate(names))
+    listed = set(probabilities)
+    return [(k, name) for k, name in enumerate(names) if name in listed]
 
 
 @contextmanager
