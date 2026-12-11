@@ -116,8 +116,8 @@ def test_a_launch_that_finds_a_tile_entry_being_written_waits_then_reuses_it(tmp
 
 def test_a_launch_that_finds_a_tiling_entry_being_written_waits_then_reuses_it(tmp_path, launches, new_artifact):
     """The holder pauses as its tiling starts, holding the tiling entry. The waiter logs
-    that it waits for that entry; once the holder is done, it tiles nothing and encodes
-    nothing."""
+    that it waits for that entry; once the holder is done, it tiles nothing. Either launch
+    may then win the tile entry, so only the total encoded is fixed: the four slides once."""
     artifact = new_artifact("concurrent_tiling_entry")
     records = _slides(tmp_path)
     started = datetime.now().astimezone().replace(microsecond=0)
@@ -133,9 +133,8 @@ def test_a_launch_that_finds_a_tiling_entry_being_written_waits_then_reuses_it(t
     (entry,) = (tmp_path / "cache" / "tiling").iterdir()
     _check_waiting_line(artifact, "waiter/waiting_line", line, entry=entry, holder=holder, started=started)
     artifact.check_equal("holder/tiled", "tiling" in held["phases"], True)
-    artifact.check_equal("holder/batches_encoded", len(held["encoded"]), 4)
-    artifact.check_equal("waiter/batches_encoded", len(waited["encoded"]), 0)
-    artifact.check_equal("waiter/phases", waited["phases"], ["checking_cache", "finished"])
+    artifact.check_equal("waiter/tiled", "tiling" in waited["phases"], False)
+    artifact.check_equal("launches/batches_encoded", len(held["encoded"]) + len(waited["encoded"]), 4)
     artifact.assert_passed()
 
 

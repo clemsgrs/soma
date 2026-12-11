@@ -33,4 +33,4 @@ Without a lock, launches on a cold cache root race. Each one extracts the same s
 - On a network share mounted `soft`, such as the CIFS share, a network cut can make the server drop a lock while its holder still runs. The launches then race as they did without the lock. soma does not detect it.
 - The lock has been tested on a local disk only. Whether it holds between machines on a network share is still to be checked.
 - After a slide2vec upgrade, the first hit on an entry takes its lock once, to record the version it verified the entry with.
-- ROI sampling entries take no lock. Each of their files is written through a staging file, and two launches write the same content.
+- ROI sampling entries take no lock. Each of their files is written through a staging file, and two launches write the same content, except `manifest.csv`, which keeps the rows of the last launch to write it.

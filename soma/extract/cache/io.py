@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import io
 import json
 import os
 import shutil
@@ -15,7 +16,7 @@ import torch
 import slide2vec.progress as slide2vec_progress
 from slide2vec.artifacts import TileEmbeddingArtifact
 
-from soma._internal.atomic_io import atomic_write_json
+from soma._internal.atomic_io import atomic_write_json, atomic_write_text
 from soma.extract.cache._types import (
     CACHE_METADATA_NAME,
     FEATURE_PAYLOAD_SUBDIRS,
@@ -320,20 +321,22 @@ def build_tile_artifacts_from_cache_payload(
 
 
 def _write_manifest(path: Path, rows: list[dict[str, object]]) -> None:
+    """Replace ``manifest.csv`` atomically: a reader sees the old or the new rows."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(
-            handle,
-            fieldnames=[
-                "sample_id",
-                "image_path",
-                "mask_path",
-                "spacing_at_level_0",
-            ],
-        )
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
+    text = io.StringIO(newline="")
+    writer = csv.DictWriter(
+        text,
+        fieldnames=[
+            "sample_id",
+            "image_path",
+            "mask_path",
+            "spacing_at_level_0",
+        ],
+    )
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(row)
+    atomic_write_text(path, text.getvalue(), newline="")
 
 
 def _write_metadata(path: Path, metadata: dict[str, Any]) -> None:
