@@ -44,7 +44,14 @@ def test_slide2vec_minimum_is_aligned_with_hs2p_6():
     # encoder's code in every sidecar and reads it from the registry
     # (``slide2vec.encoders.encoder_code``), which soma's cache checks on every hit;
     # 7.1.4 adds ``Model.dense_identity_differences``, which verifies a dense cache
-    # after an upgrade. 7.0.0 resumes an artifact only when its sidecar records the full
+    # after an upgrade. 7.1.6 loads a ``trust_remote_code`` encoder on one torchrun rank
+    # before the others (several ranks filling the Transformers module cache at once could
+    # fail a multi-GPU run), limits the progress lines its workers relay to one per second
+    # and keeps a run alive when a progress file cannot be written, ends
+    # ``Pipeline.run_with_coordinates`` with ``embedding.finished`` and ``run.finished``,
+    # and reads only the requested rows of a tiling directory other cohorts share. 7.1.7
+    # requires hs2p 6.1.3, so soma and slide2vec read masks by one rule, and leaves the
+    # cuFile setup to hs2p. 7.0.0 resumes an artifact only when its sidecar records the full
     # feature identity, and ``Model.pooled_identity_differences`` (6.3.2) reports a
     # required field the record lacks as ``MISSING_FIELD`` instead of accepting it, which
     # soma's cache check relies on. Earlier floors: 6.3.3 tiles for a patient-level model
@@ -52,7 +59,7 @@ def test_slide2vec_minimum_is_aligned_with_hs2p_6():
     # feature kind the EVA segmentation benchmarks tap.
     data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
 
-    assert "slide2vec[fm]>=7.1.4" in data["project"]["dependencies"]
+    assert "slide2vec[fm]>=7.1.7" in data["project"]["dependencies"]
 
 
 def test_hs2p_minimum_provides_registered_roi_mask_reads():
@@ -71,10 +78,15 @@ def test_hs2p_minimum_provides_registered_roi_mask_reads():
     # so a plan names the same fields and its cache keys come out the same everywhere.
     # 6.1.2 shares cuCIM's native-stderr redirect across threads (the outermost context
     # saves fd 2, the last one out restores it), so the tiling cache's parallel backend
-    # probe cannot leave fd 2 on ``/dev/null``.
+    # probe cannot leave fd 2 on ``/dev/null``. 6.1.3 gives an output pixel the same mask
+    # pixel from every window a region read starts at, for the spacing ratios of a label
+    # map's grid (453/112, say), so the bands ``soma predict`` reads a restricting mask in
+    # and the windows ``soma evaluate`` reads agree on every pixel
+    # (``tests/evaluation/test_mask_scope.py``). It also samples a full read by the rule
+    # of a region read.
     data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
 
-    assert "hs2p>=6.1.2" in data["project"]["dependencies"]
+    assert "hs2p>=6.1.3" in data["project"]["dependencies"]
 
 
 def test_release_metadata_matches_license_and_verified_python_support():

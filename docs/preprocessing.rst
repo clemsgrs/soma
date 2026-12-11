@@ -265,7 +265,13 @@ needs an explicit ``mask_backend``. hs2p 6.1.1 adds ``tiling.grid``. Its default
 ``contour``, is the grid every earlier hs2p used, so it keeps the cache keys and
 experiment ids it had before: caches and runs made with hs2p 6.1.0 are reused and
 resume, and a ``plan.yaml`` without ``grid`` reads as ``contour``. A run with
-``grid: slide`` gets its own keys.
+``grid: slide`` gets its own keys. hs2p 6.1.3 changes how a mask of a lower
+resolution is read in one case: an output pixel whose top-left corner lies
+exactly on a mask pixel boundary now always takes the mask pixel after the
+boundary. A tiling made from a tissue or annotation mask can therefore differ
+from one cached under an older hs2p by a few tiles at mask edges, and a mask
+crop in the ROI-sampling cache by one mask pixel on a few rows or columns. Cached
+tilings and crops are reused as they are; delete the cache to compute them again.
 
 Segmentation slide-manifest sampling
 ------------------------------------

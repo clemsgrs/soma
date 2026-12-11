@@ -142,8 +142,12 @@ Tile-level encoders
      - 1536
      - ``0.5``
    * - ``mettle``
-     - `Mettle <https://huggingface.co/slideflow-labs/Mettle>`_
+     - `Mettle-1 (Pre-release) <https://huggingface.co/slideflow-labs/mettle-1>`_
      - 1536 / 3072
+     - ``0.5``
+   * - ``mettle-1.5``
+     - `Mettle-1.5 <https://huggingface.co/slideflow-labs/mettle-1.5>`_
+     - 1536 (default) / 3072
      - ``0.5``
    * - ``midnight``
      - `Midnight <https://huggingface.co/kaiko-ai/midnight>`_

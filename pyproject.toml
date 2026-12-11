@@ -39,8 +39,8 @@ dependencies = [
     "huggingface-hub",
     "safetensors",
     "transformers",
-    "hs2p>=6.1.2",  # one cuCIM stderr redirect shared across threads (parallel backend probe)
-    "slide2vec[fm]>=7.1.4",  # records the encoder's code; Model.dense_identity_differences
+    "hs2p>=6.1.3",  # a mask pixel reads the same through every window and through a full read
+    "slide2vec[fm]>=7.1.7",  # requires hs2p 6.1.3; multi-GPU encoder load and progress relay fixes
     "matplotlib>=3.7",
     "croma>=1.0.0",
 ]
