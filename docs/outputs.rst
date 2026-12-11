@@ -398,6 +398,9 @@ bundles; for the other bundles, see :ref:`cohort-outputs`.
    ├── index.parquet      one row per slide and bundle
    ├── fold_0/            one directory per bundle, or ensemble/
    │   ├── <sample_id>.tif       segmentation: the label TIFF
+   │   ├── <sample_id>.class-<k>.tif
+   │   │                         segmentation, with predict.probabilities:
+   │   │                         the probability map of class k
    │   ├── <sample_id>.parquet   detection: the points
    │   └── <sample_id>.json      the slide's record
    ├── fold_1/
@@ -424,14 +427,21 @@ columns:
   no kept tile contributed. With ``predict.restrict_to_mask: true``, the share
   of the pixels inside the mask, and 0.0 for a slide with none (see
   :ref:`whole-slide-restrict`);
+- ``probability_paths`` (segmentation): a JSON object string that maps each
+  class whose probability map was written to its path, relative to the output
+  directory, such as ``{"tumour": "fold_0/slide-01.class-1.tif"}``. It is
+  ``"{}"`` without ``predict.probabilities`` (see
+  :ref:`whole-slide-probability-maps`);
 - ``num_points`` (detection): the points in the file.
 
 Each ``<sample_id>.json`` record holds the same values, the file's name and
 the ``batch_size`` the slide was predicted with (a relaunch may change it, see
-:ref:`whole-slide-plan`). A label map's record also holds ``restrict_to_mask``.
-A slide is done when its record parses and its file exists: a relaunch predicts
-only the other slides. The index is rebuilt from the records at the end of each
-launch.
+:ref:`whole-slide-plan`). A label map's record also holds ``restrict_to_mask``
+and ``probabilities``: each class written, mapped to the file name of its
+probability map, or ``{}``. A slide is done when its record parses, its file
+exists and every probability map that the record names exists: a relaunch
+predicts only the other slides. The index is rebuilt from the records at the
+end of each launch.
 
 Run index
 ---------

@@ -110,7 +110,13 @@ DTYPE_MISMATCH_POLICIES = ("error", "warn")
 DTYPE_FIELDS = ("dtype", "feature_identity.feature_dtype")
 #: The ``predict`` keys of whole-slide prediction, each with its default: a set-shape
 #: config may hold them at their default only, and each other value is refused.
-WHOLE_SLIDE_KEYS = {"ensemble": False, "stitch": "pick_one", "restrict_to_mask": False, "split": "slides"}
+WHOLE_SLIDE_KEYS = {
+    "ensemble": False,
+    "stitch": "pick_one",
+    "restrict_to_mask": False,
+    "probabilities": None,
+    "split": "slides",
+}
 #: The ``features`` keys a prediction sets. The bundles decide the others.
 FEATURES_KEYS = ("cache", "execution")
 #: The keys of the bundles' feature recipe that ``features`` may repeat, at the bundles'
@@ -280,7 +286,7 @@ def cohort_prediction_kwargs(config: Mapping[str, Any]) -> dict[str, Any]:
     bundles' recipe.
 
     The whole-slide keys of ``predict`` (``ensemble``, ``stitch``, ``restrict_to_mask``,
-    ``split``) are accepted at their default and dropped. Raises ``ValueError`` for another
+    ``probabilities``, ``split``) are accepted at their default and dropped. Raises ``ValueError`` for another
     value of one, an unknown section or key (``predict.check_features`` included: skipping
     the feature check is for Python only), or a missing ``predict.output_dir``,
     ``predict.bundles`` or ``cohort.records``.
@@ -337,6 +343,11 @@ _WHOLE_SLIDE_REFUSALS = {
     "restrict_to_mask": (
         "predict.restrict_to_mask applies to the label maps of segmentation bundles; "
         "set-shape bundles predict one row per sample. Remove predict.restrict_to_mask."
+    ),
+    "probabilities": (
+        "predict.probabilities writes the probability maps of segmentation bundles beside "
+        "their label maps; set-shape bundles predict one row per sample. Remove "
+        "predict.probabilities."
     ),
     "split": (
         "predict.split deals the tiles of one slide across devices, for segmentation and "

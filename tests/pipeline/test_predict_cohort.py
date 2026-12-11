@@ -920,7 +920,13 @@ def test_a_set_shape_config_takes_the_whole_slide_settings_at_their_defaults():
     """A config written for whole slides keeps its defaults: they do not apply."""
     from soma.pipeline.cohort_prediction import cohort_prediction_kwargs
 
-    defaults = {"ensemble": False, "stitch": "pick_one", "restrict_to_mask": False, "split": "slides"}
+    defaults = {
+        "ensemble": False,
+        "stitch": "pick_one",
+        "restrict_to_mask": False,
+        "probabilities": None,
+        "split": "slides",
+    }
     config = {"predict": {"output_dir": "out", "bundles": "runs/r", **defaults}, "cohort": {"records": "r.csv"}}
 
     kwargs = cohort_prediction_kwargs(config)

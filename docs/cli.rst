@@ -160,7 +160,8 @@ Available commands
    Segmentation and detection bundles, all of one family:
    the config has three sections: ``predict`` (``output_dir``,
    ``bundles``, ``ensemble``, ``stitch``, ``restrict_to_mask``,
-   ``batch_size``, ``num_workers``, ``devices``, ``split``),
+   ``probabilities``, ``batch_size``, ``num_workers``, ``devices``,
+   ``split``),
    ``cohort`` (``records``, and
    optionally ``splits``, ``subset`` and ``fold``: a fold, or
    ``bundle`` for each bundle's own fold) and ``extraction`` (the
@@ -192,8 +193,8 @@ Available commands
    (as above), ``features`` (``cache`` and ``execution``, the
    schemas of a run config) and
    ``extraction`` (``tiling.backend`` only). ``ensemble: true`` is
-   refused, and so is any value of ``stitch``, ``restrict_to_mask``
-   and ``split`` but their default. The features of the samples to
+   refused, and so is any value of ``stitch``, ``restrict_to_mask``,
+   ``probabilities`` and ``split`` but their default. The features of the samples to
    predict are extracted again with the recipe the bundles record
    (encoder, extraction, spacing policy and precision), through the
    feature cache. All bundles must record the same recipe, and a

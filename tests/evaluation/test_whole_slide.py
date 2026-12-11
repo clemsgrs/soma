@@ -12,6 +12,7 @@ this process. The slides are synthetic TIFFs and the bundles carry the weight-fr
 from __future__ import annotations
 
 import hashlib
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +23,7 @@ from soma.data.manifests import ImageEntry
 from soma.evaluation.whole_slide import (
     DealtTileOutputs,
     DeviceTileOutputs,
+    ProbabilityMap,
     SlideFrame,
     SlideTiles,
     TileBatch,
@@ -219,12 +221,14 @@ def sha256(path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+@pytest.mark.parametrize("classes", [(), (2, 0)], ids=["labels", "probabilities"])
 @pytest.mark.parametrize(
     ("stitch", "ensemble"),
     [("pick_one", False), ("average", False), ("pick_one", True), ("average", True)],
     ids=["pick_one", "average", "ensemble-pick_one", "ensemble-average"],
 )
-def test_a_seam_holding_no_model_writes_the_maps_one_device_writes(tmp_path, stitch, ensemble):
+def test_a_seam_holding_no_model_writes_the_maps_one_device_writes(tmp_path, stitch, ensemble, classes):
+    """The label maps and, with ``classes``, the probability maps of those classes."""
     slide = write_slide(tmp_path / "s1.tif", blocky(120, 150))
     bundles = [save_bundle(tmp_path / name / "bundle", seed=seed) for name, seed in (("a", 0), ("b", 1))]
     tiles = SlideTiles(
@@ -239,6 +243,10 @@ def test_a_seam_holding_no_model_writes_the_maps_one_device_writes(tmp_path, sti
     def maps(outputs, directory):
         paths = [tmp_path / directory / f"{k}.tif" for k in range(1 if ensemble else 2)]
         paths[0].parent.mkdir()
+        probabilities = [
+            [ProbabilityMap(k, path.with_suffix(f".class-{k}.tif"), {"class_index": k}) for k in classes]
+            for path in paths
+        ]
         fractions = predict_slide_label_maps(
             outputs,
             tiles=tiles,
@@ -248,13 +256,72 @@ def test_a_seam_holding_no_model_writes_the_maps_one_device_writes(tmp_path, sti
             ensemble=ensemble,
             stitch=stitch,
             batch_size=5,
+            probabilities=probabilities,
         )
-        return [sha256(path) for path in paths], fractions
+        files = sorted((tmp_path / directory).iterdir())
+        assert len(files) == len(paths) * (1 + len(classes))
+        return [(path.name, sha256(path)) for path in files], fractions
 
     written = maps(on_device, "device")
 
     assert maps(replayed, "replayed") == written
     assert all(0 < fraction < 1 for fraction in written[1])  # the lattice leaves the slide's edges out
+
+
+class Watched:
+    """A model-free seam that makes each bundle's logits when they are read and, when the
+    next batch is asked for, notes whether a tensor of the previous batch is still alive:
+    its logits, or one computed from them and handed to :meth:`watch`."""
+
+    def __init__(self, heads) -> None:
+        self.heads, self.alive, self._refs = list(heads), [], []
+
+    def watch(self, tensor: torch.Tensor) -> torch.Tensor:
+        self._refs.append(weakref.ref(tensor))
+        return tensor
+
+    def batches(self, tiles: SlideTiles, *, batch_size: int):
+        for start in range(0, len(tiles.origins), batch_size):
+            if start:
+                self.alive.append(any(ref() is not None for ref in self._refs))
+            self._refs = []
+            origins = tiles.origins[start : start + batch_size]
+            yield TileBatch(origins, self._outputs(len(origins)))
+
+    def _outputs(self, count: int):
+        for head in self.heads:
+            yield DenseModelOutput(logits=self.watch(torch.rand(count, int(head.num_classes), TILE, TILE)))
+
+
+@pytest.mark.parametrize(
+    ("ensemble", "classes"), [(False, ()), (True, (2, 0))], ids=["one-head-labels", "ensemble-probabilities"]
+)
+def test_pick_one_holds_no_tensor_of_a_batch_while_the_next_batch_is_decoded(tmp_path, monkeypatch, ensemble, classes):
+    import soma.evaluation.whole_slide as whole_slide
+
+    bundles = [save_bundle(tmp_path / name / "bundle", seed=seed) for name, seed in (("a", 0), ("b", 1))]
+    watched = Watched(DeviceTileOutputs.load(bundles if ensemble else bundles[:1]).heads)
+    mean_softmax = whole_slide.mean_softmax
+    monkeypatch.setattr(whole_slide, "mean_softmax", lambda outputs: watched.watch(mean_softmax(outputs)))
+    frame = SlideFrame.from_grid(
+        tile_px=TILE, overlap=0.5, step_lv0=STEP_PX, slide_size=(150, 120), level0_spacing_um=SPACING_UM
+    )
+    path = tmp_path / "maps" / "s1.tif"
+    path.parent.mkdir()
+
+    predict_slide_label_maps(
+        watched,
+        tiles=slide_tiles(LATTICE),
+        frame=frame,
+        paths=[path],
+        metadata=[{"stitch": "pick_one"}],
+        ensemble=ensemble,
+        stitch="pick_one",
+        batch_size=5,
+        probabilities=[[ProbabilityMap(k, path.with_suffix(f".class-{k}.tif"), {"class_index": k}) for k in classes]],
+    )
+
+    assert watched.alive == [False] * (len(range(0, len(LATTICE), 5)) - 1)
 
 
 @pytest.fixture

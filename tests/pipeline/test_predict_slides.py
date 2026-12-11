@@ -360,6 +360,272 @@ def test_next_to_a_tile_that_was_not_kept_average_labels_the_margin_pick_one_giv
     assert rows["average"].not_predicted_fraction == pytest.approx(16 / 48)
 
 
+# --- probability maps ----------------------------------------------------------------- #
+
+#: The tile each column of the 48 px column slide takes its values from with pick one, at
+#: overlap 0.5 on 32 px tiles: tile 0 for the first 24 px, then tile ``(p - 8) // 16``.
+PICKED_TILE = np.array([0] * 24 + [1] * 16 + [2] * 8)
+
+
+def probability_maps(directory, sample_id: str = "s1") -> dict[int, np.ndarray]:
+    """Each ``<sample_id>.class-<k>.tif`` in ``directory``, read back through hs2p, by ``k``."""
+    found = {}
+    for path in directory.glob(f"{sample_id}.class-*.tif"):
+        found[int(path.name[len(sample_id) + len(".class-") : -len(".tif")])] = read_map(path)
+    return dict(sorted(found.items()))
+
+
+def assert_scaled(values: np.ndarray, probabilities) -> None:
+    """``values`` are ``probabilities`` x 255 rounded to the nearest integer."""
+    assert values.dtype == np.uint8
+    np.testing.assert_array_less(np.abs(values - 255 * np.asarray(probabilities)), 0.5 + 1e-3)
+
+
+def test_probabilities_all_writes_each_class_s_probabilities_beside_the_label_map(tmp_path, column_softmax):
+    """Pick one: each map pixel takes the softmax of the one tile the rule names, here the
+    tile's row of ``TABLE``, and stores ``p x 255`` rounded in the map of each class."""
+    records = column_slide(tmp_path)
+    bundle = save_bundle(tmp_path / "run" / "bundle", decoder=column_softmax())
+
+    soma.predict_slides(
+        output_dir=tmp_path / "predictions", bundles=bundle, records=records, extraction=HALF, probabilities="all"
+    )
+
+    directory = tmp_path / "predictions" / "run"
+    maps = probability_maps(directory)
+    assert sorted(maps) == [0, 1, 2]
+    for k, values in maps.items():
+        assert values.shape == (32, 48)
+        assert_scaled(values, np.tile(np.array(TABLE)[PICKED_TILE, k], (32, 1)))
+
+
+def test_averaged_probabilities_are_the_hann_weighted_mean_softmax(tmp_path, column_softmax):
+    """Average: column ``c`` is covered by the tiles at ``x = 16 k`` with ``0 <= c - 16 k <
+    32``. The tiles of one column share their softmax, so the rows' weights drop out, and
+    the mean is ``sum_k w(c - 16 k) TABLE[k] / sum_k w(c - 16 k)``. At column 20 that is
+    ``[0.170, 0.409, 0.421]``, stored as ``[43, 104, 107]``."""
+    records = column_slide(tmp_path)
+    bundle = save_bundle(tmp_path / "run" / "bundle", decoder=column_softmax())
+
+    soma.predict_slides(
+        output_dir=tmp_path / "predictions",
+        bundles=bundle,
+        records=records,
+        extraction=HALF,
+        stitch="average",
+        probabilities="all",
+    )
+
+    maps = probability_maps(tmp_path / "predictions" / "run")
+    assert [values[0, 20] for values in maps.values()] == [43, 104, 107]
+    expected = np.zeros((48, 3))
+    for column in range(48):
+        covering = [k for k in range(3) if 0 <= column - 16 * k < TILE]
+        weights = np.array([hann(column - 16 * k) for k in covering])
+        expected[column] = weights @ np.array(TABLE)[covering] / weights.sum()
+    for k, values in maps.items():
+        assert_scaled(values, np.tile(expected[:, k], (32, 1)))
+
+
+@pytest.mark.parametrize("stitch", ["pick_one", "average"])
+def test_the_class_maps_agree_with_the_label_map_and_add_up_to_255(tmp_path, two_slides, stitch):
+    """A model with random weights. At every predicted pixel where one class map holds the
+    highest value, that class is the label map's; the three values add up to 255 within
+    1.5, the rounding of each."""
+    bundle = save_bundle(tmp_path / "run" / "bundle")
+    output_dir = tmp_path / "predictions"
+
+    index = soma.predict_slides(
+        output_dir=output_dir, bundles=bundle, records=two_slides, stitch=stitch, probabilities="all", **RESUME
+    )
+
+    for row in index.itertuples():
+        labels = read_map(output_dir / row.path)
+        stack = np.stack(list(probability_maps(output_dir / "run", row.sample_id).values()))
+        predicted = labels > 0
+        unique = (stack == stack.max(axis=0)).sum(axis=0) == 1
+        assert predicted.all() and unique.mean() > 0.9
+        np.testing.assert_array_equal(stack.argmax(axis=0)[unique], labels[unique] - 1)
+        assert np.abs(stack.astype(int).sum(axis=0) - 255).max() <= 1.5
+        assert len(np.unique(labels)) == 3 and len(np.unique(stack)) > 50  # the check bites
+
+
+@pytest.mark.parametrize("stitch", ["pick_one", "average"])
+def test_probabilities_leave_the_label_maps_and_their_metadata_as_they_are(tmp_path, two_slides, stitch):
+    bundle = save_bundle(tmp_path / "run" / "bundle")
+    indices = {}
+    for probabilities in (None, "all"):
+        indices[probabilities] = soma.predict_slides(
+            output_dir=tmp_path / str(probabilities),
+            bundles=bundle,
+            records=two_slides,
+            stitch=stitch,
+            probabilities=probabilities,
+            **RESUME,
+        )
+
+    label_maps = {name: digest for name, digest in maps_of(tmp_path / "all").items() if ".class-" not in name}
+    assert label_maps == maps_of(tmp_path / "None")
+    assert sorted(label_maps) == ["s1.tif", "s2.tif"]
+    columns = [column for column in indices[None].columns if column != "probability_paths"]
+    assert indices["all"][columns].equals(indices[None][columns])
+
+
+@pytest.mark.parametrize(("stitch", "predicted"), [("pick_one", 24), ("average", 32)], ids=["pick_one", "average"])
+def test_a_pixel_the_label_map_does_not_predict_is_0_in_every_probability_map(
+    tmp_path, column_softmax, stitch, predicted
+):
+    """Tissue in the first 8 columns keeps the tiles of column 0 only: pick one predicts
+    columns 0 to 23 from them, and averaging columns 0 to 31. There each class map holds
+    tile 0's softmax; everywhere else the label map and every class map are 0."""
+    records = column_slide(tmp_path, tissue_columns=8)
+    bundle = save_bundle(tmp_path / "run" / "bundle", decoder=column_softmax())
+
+    index = soma.predict_slides(
+        output_dir=tmp_path / "predictions",
+        bundles=bundle,
+        records=records,
+        extraction={**HALF, "masks": {"min_coverage": {"tissue": 0.1}}},
+        stitch=stitch,
+        probabilities="all",
+    )
+
+    (row,) = index.itertuples()
+    labels = read_map(tmp_path / "predictions" / row.path)
+    assert (labels[:, :predicted] == 2).all() and not labels[:, predicted:].any()
+    for k, values in probability_maps(tmp_path / "predictions" / "run").items():
+        assert_scaled(values[:, :predicted], TABLE[0][k])
+        assert not values[:, predicted:].any()
+
+
+@pytest.mark.parametrize("stitch", ["pick_one", "average"])
+def test_restricted_probability_maps_are_the_unrestricted_ones_0_out_of_scope(tmp_path, stitch):
+    records, in_scope = scoped_cohort(tmp_path, 1)
+    bundle = save_bundle(tmp_path / "run" / "bundle")
+
+    labels = restricted_and_not(tmp_path, records, bundle, extraction=SCOPED, stitch=stitch, probabilities="all")
+
+    restricted, unrestricted = (probability_maps(tmp_path / f"restrict_{flag}" / "run", "s0") for flag in (True, False))
+    assert sorted(restricted) == sorted(unrestricted) == [0, 1, 2]
+    for k, values in restricted.items():
+        assert unrestricted[k][~in_scope["s0"]].any()
+        np.testing.assert_array_equal(values, np.where(in_scope["s0"], unrestricted[k], 0))
+        assert not values[labels[True]["run", "s0"] == 0].any()
+
+
+#: A head whose classes have names of their own.
+NAMED = {"class_names": ["stroma", "tumour", "necrosis"]}
+
+
+@pytest.mark.parametrize(
+    ("probabilities", "named"),
+    [
+        (None, {}),
+        ("all", {"stroma": "s1.class-0.tif", "tumour": "s1.class-1.tif", "necrosis": "s1.class-2.tif"}),
+    ],
+    ids=["off", "all"],
+)
+def test_the_record_names_each_probability_map_and_the_index_gives_its_path(tmp_path, cohort, probabilities, named):
+    """The record maps each class written to its file, in class order; the index's
+    ``probability_paths`` is the same as a JSON object string, the paths relative to the
+    output directory. With no probability map, they are ``{}`` and ``"{}"``."""
+    bundle = save_bundle(tmp_path / "run" / "bundle", head=NAMED)
+
+    index = predict(tmp_path, cohort, bundle, probabilities=probabilities)
+
+    (row,) = index.itertuples()
+    record = json.loads((tmp_path / "predictions" / "run" / "s1.json").read_text())
+    assert list(record["probabilities"].items()) == list(named.items())
+    assert list(index.columns)[-1] == "probability_paths"
+    assert list(json.loads(row.probability_paths).items()) == [(name, f"run/{file}") for name, file in named.items()]
+    if probabilities is None:
+        assert row.probability_paths == "{}"
+    for file in named.values():
+        assert (tmp_path / "predictions" / "run" / file).is_file()
+
+
+def test_a_list_of_class_names_writes_only_those_classes(tmp_path, cohort):
+    """In class order, whatever the order of the list; each file is the one ``all`` writes."""
+    bundle = save_bundle(tmp_path / "run" / "bundle", head=NAMED)
+    predict(tmp_path / "every", cohort, bundle, probabilities="all")
+
+    predict(tmp_path, cohort, bundle, probabilities=["necrosis", "stroma"])
+
+    directory = tmp_path / "predictions" / "run"
+    files = sorted(path.name for path in directory.iterdir())
+    assert files == ["s1.class-0.tif", "s1.class-2.tif", "s1.json", "s1.tif"]
+    record = json.loads((directory / "s1.json").read_text())
+    assert list(record["probabilities"].items()) == [("stroma", "s1.class-0.tif"), ("necrosis", "s1.class-2.tif")]
+    for file in record["probabilities"].values():
+        assert sha256(directory / file) == sha256(tmp_path / "every" / "predictions" / "run" / file)
+
+
+def test_a_class_named_all_is_asked_for_as_a_list(tmp_path, cohort):
+    bundle = save_bundle(tmp_path / "run" / "bundle", head={"class_names": ["all", "tumour", "necrosis"]})
+
+    index = predict(tmp_path, cohort, bundle, probabilities=["all"])
+
+    (row,) = index.itertuples()
+    assert json.loads(row.probability_paths) == {"all": "run/s1.class-0.tif"}
+
+
+@pytest.mark.parametrize("stitch", ["pick_one", "average"])
+def test_an_ensemble_s_probability_maps_are_the_mean_of_its_bundles_maps(tmp_path, two_slides, stitch):
+    """Each bundle's map rounds its own probabilities; the ensemble's rounds their mean."""
+    bundles = [save_bundle(tmp_path / name / "bundle", seed=seed) for name, seed in (("a", 0), ("b", 1))]
+    run = {"bundles": bundles, "records": two_slides, "stitch": stitch, "probabilities": "all", **RESUME}
+    soma.predict_slides(output_dir=tmp_path / "each", **run)
+
+    soma.predict_slides(output_dir=tmp_path / "ensemble", ensemble=True, **run)
+
+    for sample_id in ("s1", "s2"):
+        ensemble = probability_maps(tmp_path / "ensemble" / "ensemble", sample_id)
+        a, b = (probability_maps(tmp_path / "each" / name, sample_id) for name in "ab")
+        assert sorted(ensemble) == sorted(a) == sorted(b) == [0, 1, 2]
+        for k, values in ensemble.items():
+            assert not np.array_equal(a[k], b[k])
+            assert np.abs(values - (a[k].astype(float) + b[k]) / 2).max() <= 1
+
+
+def test_each_bundle_s_directory_gets_its_own_probability_maps(tmp_path, cohort):
+    """Without an ensemble, each bundle writes its own maps, each naming that bundle."""
+    import tifffile
+
+    bundles = [save_bundle(tmp_path / name / "bundle", seed=seed) for name, seed in (("a", 0), ("b", 1))]
+
+    predict(tmp_path, cohort, bundles, probabilities="all")
+
+    output_dir = tmp_path / "predictions"
+    for k in range(3):
+        a, b = (output_dir / name / f"s1.class-{k}.tif" for name in "ab")
+        assert not np.array_equal(read_map(a), read_map(b))
+        for name, path in (("a", a), ("b", b)):
+            with tifffile.TiffFile(path) as tiff:
+                metadata = json.loads(tiff.pages[0].description)
+            assert [bundle["name"] for bundle in metadata["bundles"]] == [name]
+
+
+def test_with_fold_bundle_a_slide_gets_probability_maps_only_from_the_bundles_that_predict_it(tmp_path, rotating):
+    records, splits = rotating
+    bundles = fold_bundles(tmp_path, records, splits)
+
+    soma.predict_slides(
+        output_dir=tmp_path / "predictions",
+        bundles=bundles,
+        records=records,
+        splits=splits,
+        probabilities=["class_1"],
+        **OWN_FOLD,
+    )
+
+    assert sorted(files_of(tmp_path / "predictions")) == [
+        f"fold_{fold}/{sample_id}{suffix}"
+        for fold, sample_ids in ((0, ("s0", "s1")), (1, ("s2", "s3")))
+        for sample_id in sample_ids
+        for suffix in (".class-1.tif", ".json", ".tif")
+    ]
+
+
 def test_with_overlap_zero_average_writes_the_pick_one_map(tmp_path):
     """With no overlap each pixel has one tile: both stitches write the same map."""
     _, records, _ = one_slide_cohort(tmp_path)
@@ -565,10 +831,12 @@ def test_a_mask_finer_than_the_map_is_read_in_windows_under_hs2p_s_read_cap(tmp_
 # --- not predicted -------------------------------------------------------------------- #
 
 
-def test_a_slide_without_tissue_gets_an_all_zero_map_and_a_warning(tmp_path):
+@pytest.mark.parametrize("probabilities", [None, "all"])
+def test_a_slide_without_tissue_gets_an_all_zero_map_and_a_warning(tmp_path, probabilities):
     """One slide's mask is empty and another has no mask over a blank (white) slide, so
     hs2p's tissue segmentation finds nothing: each gets a map of zeros at the slide's
-    size, a record with no tiles, and a warning naming it."""
+    size, a record with no tiles, and a warning naming it; and, with ``probabilities``,
+    probability maps of zeros."""
     height, width = 120, 150
     empty_mask = write_mask(tmp_path / "s1_mask.tif", np.zeros((height, width)))
     s1 = write_slide(tmp_path / "s1.tif", blocky(height, width))
@@ -588,6 +856,7 @@ def test_a_slide_without_tissue_gets_an_all_zero_map_and_a_warning(tmp_path):
             bundles=bundle,
             records=records,
             extraction={"tiling": dict(TIFFFILE)},
+            probabilities=probabilities,
         )
 
     assert sorted(str(w.message).split("'")[1] for w in caught if "no kept tile" in str(w.message)) == ["s1", "s2"]
@@ -598,6 +867,10 @@ def test_a_slide_without_tissue_gets_an_all_zero_map_and_a_warning(tmp_path):
         assert not label_map.any()
         assert row.num_tiles == 0
         assert row.not_predicted_fraction == 1.0
+        maps = probability_maps(tmp_path / "predictions" / "run", row.sample_id)
+        assert sorted(maps) == ([] if probabilities is None else [0, 1, 2])
+        for values in maps.values():
+            assert values.shape == (height, width) and not values.any()
 
 
 # --- several bundles ------------------------------------------------------------------ #
@@ -763,6 +1036,76 @@ def test_the_record_and_the_map_s_metadata_hold_restrict_to_mask(tmp_path, cohor
         metadata = json.loads(tiff.pages[0].description)
     assert metadata["restrict_to_mask"] is restrict
     assert json.loads(path.with_suffix(".json").read_text())["restrict_to_mask"] is restrict
+
+
+@pytest.mark.parametrize(
+    ("probabilities", "match"),
+    [
+        (
+            ["necrosis", "fat", "bone"],
+            r"predict\.probabilities names \['fat', 'bone'\], which bundle .*run/bundle does not have; "
+            r"its classes are \['stroma', 'tumour', 'necrosis'\]",
+        ),
+        (["stroma", "tumour", "stroma"], r"predict\.probabilities names \['stroma'\] more than once"),
+        ([], r"predict\.probabilities is an empty list: omit the key"),
+        ("tumour", r"predict\.probabilities must be null, all or a list of class names, got 'tumour'"),
+        (True, r"predict\.probabilities must be null, all or a list of class names, got True"),
+        ({"tumour": 1}, r"predict\.probabilities must be null, all or a list of class names, got \{'tumour': 1\}"),
+        (["tumour", 1], r"predict\.probabilities must be null, all or a list of class names, got \['tumour', 1\]"),
+    ],
+    ids=["unknown", "repeated", "empty", "a-name", "bool", "mapping", "not-a-name"],
+)
+def test_probabilities_are_refused_before_any_slide_is_predicted(tmp_path, cohort, probabilities, match):
+    bundle = save_bundle(tmp_path / "run" / "bundle", head=NAMED)
+
+    with pytest.raises(ValueError, match=match):
+        predict(tmp_path, cohort, bundle, probabilities=probabilities)
+    assert not (tmp_path / "predictions").exists()
+
+
+def test_a_named_class_must_be_a_class_of_every_bundle(tmp_path, cohort):
+    bundles = [
+        save_bundle(tmp_path / "a" / "bundle", head=NAMED),
+        save_bundle(tmp_path / "b" / "bundle", head={"class_names": ["stroma", "fat", "necrosis"]}),
+    ]
+
+    with pytest.raises(ValueError, match=r"\['tumour'\], which bundle .*/b/bundle does not have"):
+        predict(tmp_path, cohort, bundles, probabilities=["stroma", "tumour"])
+    assert not (tmp_path / "predictions").exists()
+
+    index = predict(tmp_path, cohort, bundles, probabilities=["necrosis"])
+    assert [json.loads(paths) for paths in index.probability_paths] == [
+        {"necrosis": "a/s1.class-2.tif"},
+        {"necrosis": "b/s1.class-2.tif"},
+    ]
+
+
+def test_a_bundle_that_records_no_class_names_is_checked_against_its_head_s_classes(tmp_path, cohort):
+    """With ``class_names: null`` in ``preprocessing.json``, the head names the classes
+    ``class_0``, ``class_1``, ..."""
+    bundle = save_bundle(tmp_path / "run" / "bundle", class_names=None)
+
+    with pytest.raises(ValueError, match=r"\['tumour'\], .*its classes are \['class_0', 'class_1', 'class_2'\]"):
+        predict(tmp_path, cohort, bundle, probabilities=["tumour"])
+    assert not (tmp_path / "predictions").exists()
+
+    (row,) = predict(tmp_path, cohort, bundle, probabilities=["class_1"]).itertuples()
+    assert json.loads(row.probability_paths) == {"class_1": "run/s1.class-1.tif"}
+
+
+def test_probabilities_refuse_a_slide_whose_id_is_another_s_followed_by_a_class_suffix(tmp_path):
+    """Slide ``X`` would write its class 0 map as ``X.class-0.tif``, the label map of slide
+    ``X.class-0``. Nothing is written."""
+    rows = []
+    for sample_id in ("X", "Y", "X.class-0"):
+        slide = write_slide(tmp_path / f"{sample_id}.tif", blocky(96, 96))
+        rows.append({"sample_id": sample_id, "image_path": str(slide)})
+    records = write_records(tmp_path / "dataset.csv", rows)
+    bundle = save_bundle(tmp_path / "run" / "bundle")
+
+    with pytest.raises(ValueError, match=r"slides 'X' and 'X\.class-0'.*X\.class-0\.tif"):
+        predict(tmp_path, records, bundle, probabilities=["class_2"])
+    assert not (tmp_path / "predictions").exists()
 
 
 def test_restrict_to_mask_refuses_slides_without_a_mask_path_before_any_is_predicted(tmp_path):
@@ -1065,6 +1408,77 @@ def test_a_map_without_a_whole_record_is_predicted_again(tmp_path, two_slides, e
     assert json.loads(record.read_text())["sample_id"] == "s1"
 
 
+def test_a_slide_whose_record_names_a_missing_probability_map_is_predicted_again(
+    tmp_path, two_slides, encoder_forwards
+):
+    bundle = save_bundle(tmp_path / "run" / "bundle")
+    output_dir = tmp_path / "predictions"
+    run = {"output_dir": output_dir, "bundles": bundle, "records": two_slides, "probabilities": "all", **RESUME}
+    first = soma.predict_slides(**run)
+    before = maps_of(output_dir)
+    assert len(before) == 2 * 4
+    per_slide = len(encoder_forwards) // 2
+    (output_dir / "run" / "s1.class-1.tif").unlink()
+    encoder_forwards.clear()
+
+    index = soma.predict_slides(**run)
+
+    assert len(encoder_forwards) == per_slide  # s1 again, not s2
+    assert maps_of(output_dir) == before
+    assert index.equals(first)
+
+
+@pytest.mark.parametrize(
+    ("first", "then"),
+    [
+        (None, "all"),
+        ("all", None),
+        ("all", ["class_0", "class_1", "class_2"]),
+        (["class_0", "class_2"], ["class_2", "class_0"]),
+    ],
+    ids=["on", "off", "all-as-a-list", "reordered"],
+)
+def test_a_relaunch_with_another_probabilities_value_is_refused(tmp_path, two_slides, first, then):
+    bundle = save_bundle(tmp_path / "run" / "bundle")
+    run = {"output_dir": tmp_path / "predictions", "bundles": bundle, "records": two_slides, **RESUME}
+    soma.predict_slides(**run, probabilities=first)
+    plan = (tmp_path / "predictions" / "plan.yaml").read_text()
+    assert yaml.safe_load(plan)["predict"]["probabilities"] == first
+
+    refusal = r"differs from the current plan \(differing keys: \['predict.probabilities'\]\)"
+    with pytest.raises(ValueError, match=refusal):
+        soma.predict_slides(**run, probabilities=then)
+    assert (tmp_path / "predictions" / "plan.yaml").read_text() == plan
+
+
+def test_a_directory_predicted_before_probability_maps_relaunches_with_them_off(tmp_path, two_slides, encoder_forwards):
+    """Its ``plan.yaml`` and its records have no ``probabilities``, and its index no
+    ``probability_paths``: the plan replays with ``probabilities: null``, no slide is
+    predicted again, and the index is rebuilt with ``"{}"`` in every row."""
+    from soma.pipeline.slide_prediction import slide_prediction_kwargs
+
+    bundle = save_bundle(tmp_path / "run" / "bundle")
+    output_dir = tmp_path / "predictions"
+    first = soma.predict_slides(output_dir=output_dir, bundles=bundle, records=two_slides, **RESUME)
+    saved = yaml.safe_load((output_dir / "plan.yaml").read_text())
+    del saved["predict"]["probabilities"]
+    (output_dir / "plan.yaml").write_text(yaml.safe_dump(saved, sort_keys=False))
+    for path in (output_dir / "run").glob("*.json"):
+        record = json.loads(path.read_text())
+        del record["probabilities"]
+        path.write_text(json.dumps(record, indent=2) + "\n")
+    first.drop(columns="probability_paths").to_parquet(output_dir / "index.parquet", index=False)
+    encoder_forwards.clear()
+
+    replayed = soma.predict_slides(**slide_prediction_kwargs(saved))
+
+    assert encoder_forwards == []
+    assert list(replayed.probability_paths) == ["{}", "{}"]
+    assert replayed.equals(first)
+    assert pd.read_parquet(output_dir / "index.parquet").equals(first)
+    assert yaml.safe_load((output_dir / "plan.yaml").read_text())["predict"]["probabilities"] is None
+
+
 def test_a_relaunch_of_a_finished_plan_predicts_nothing(tmp_path, two_slides, encoder_forwards):
     bundle = save_bundle(tmp_path / "run" / "bundle")
     output_dir = tmp_path / "predictions"
@@ -1306,17 +1720,26 @@ def worker_processes() -> list:
 )
 def test_split_tiles_on_two_devices_writes_the_files_of_one_device(tmp_path, two_slides, ensemble, stitch):
     """Each slide's tiles are dealt to two device workers in chunks of one batch. Two
-    bundles write each its own map, or one ensemble map, byte for byte the maps of one
-    device, with the same records and index; each worker logs to its own file."""
+    bundles write each its own map and its class maps, or one ensemble map and its class
+    maps, byte for byte the maps of one device, with the same records and index; each
+    worker logs to its own file."""
     bundles = [save_bundle(tmp_path / name / "bundle", seed=seed) for name, seed in (("a", 0), ("b", 1))]
-    run = {"bundles": bundles, "records": two_slides, "ensemble": ensemble, "stitch": stitch, **CHUNKED}
+    run = {
+        "bundles": bundles,
+        "records": two_slides,
+        "ensemble": ensemble,
+        "stitch": stitch,
+        "probabilities": ["class_0", "class_2"],
+        **CHUNKED,
+    }
     alone = soma.predict_slides(output_dir=tmp_path / "alone", **run)
 
     split = soma.predict_slides(output_dir=tmp_path / "split", **run, **SPLIT_TILES)
 
     assert split.equals(alone)
     assert files_of(tmp_path / "split") == files_of(tmp_path / "alone")
-    assert len(files_of(tmp_path / "alone")) == (1 if ensemble else 2) * 2 * 2  # a map and a record per slide
+    # A map, two class maps and a record per slide.
+    assert len(files_of(tmp_path / "alone")) == (1 if ensemble else 2) * 2 * 4
     assert yaml.safe_load((tmp_path / "split" / "plan.yaml").read_text())["predict"]["split"] == "tiles"
     # Both workers take part in every slide: worker 0 gets chunks 0, 2, 4 and 6 of five
     # tiles, worker 1 chunks 1, 3, 5 and 7, the last of one tile.

@@ -65,6 +65,17 @@ on the map's grid, so one band-sized array is added. ``not_predicted_fraction`` 
 the share of the in-scope pixels that are 0, and 0.0 when none is in scope.
 
 Values: class ``k`` is written as ``k + 1``.
+
+Probability maps
+----------------
+A label map may have a :class:`ProbabilityMap` per class beside it, on the same grid, each
+written by its own label-TIFF writer from the same band rows, in the same pass. A value is
+``p x 255`` rounded, uint8. With pick one, ``p`` is the softmax of the tile the pixel is
+taken from (the ensemble's mean softmax with ``ensemble``), and only the classes written
+leave the device, as uint8. With averaging, it is the Hann-weighted mean softmax: a
+pixel's sum for the class over the sum of its sums for every class, which is its weight
+since each tile's softmax adds up to 1. A pixel that is 0 in the label map (no tile, or
+out of scope) is 0 in every probability map. The label map is computed as without them.
 """
 
 from __future__ import annotations
@@ -87,6 +98,8 @@ from soma.models.model import DenseModelOutput, forward_sharing_encoder, mean_so
 __all__ = [
     "DealtTileOutputs",
     "DeviceTileOutputs",
+    "PROBABILITY_SCALE",
+    "ProbabilityMap",
     "SlideFrame",
     "SlideTiles",
     "STITCHES",
@@ -101,6 +114,8 @@ __all__ = [
 WRITE_TILE_PX = 256
 #: The largest class count a uint8 map holds once class ``k`` is written as ``k + 1``.
 MAX_CLASSES = 255
+#: A probability map stores ``p`` as ``round(p * PROBABILITY_SCALE)`` in uint8.
+PROBABILITY_SCALE = 255
 #: How often a blocked hand-over to a writer checks that the writer is still running.
 _POLL_SECONDS = 0.5
 #: How the overlapping tiles of a map are combined (``predict.stitch``); the first is the default.
@@ -336,45 +351,52 @@ class MaskScope:
 
 
 class _Band:
-    """The map rows still being filled: full rows of storage tiles go to ``stream``.
+    """The map rows still being filled: full rows of storage tiles go to ``streams``.
 
-    Writes arrive in row order, so the first row a write touches never decreases: every
-    map row above it is final. The band holds one row of storage tiles plus one model
-    tile, enough for any write (at most a tile's rows). With a ``scope``, a final row is 0
-    wherever the scope is out.
+    The band holds one uint8 plane per stream: plane 0 is the label map, and each other
+    plane a probability map of it. Writes arrive in row order, so the first row a write
+    touches never decreases: every map row above it is final. The band holds one row of
+    storage tiles plus one model tile, enough for any write (at most a tile's rows). With
+    a ``scope``, a final row of the label map is 0 wherever the scope is out, and a
+    probability map is 0 wherever the label map is.
     """
 
     def __init__(
-        self, frame: SlideFrame, stream: _LabelTiffStream, tile_px: int, scope: MaskScope | None = None
+        self, frame: SlideFrame, streams: Sequence[_LabelTiffStream], tile_px: int, scope: MaskScope | None = None
     ) -> None:
         self._frame = frame
-        self._stream = stream
+        self._streams = list(streams)
         self._tile_px = tile_px
         self._scope = scope
-        self._rows = np.zeros((tile_px + frame.tile_px, frame.width), dtype=np.uint8)
+        self._rows = np.zeros((len(self._streams), tile_px + frame.tile_px, frame.width), dtype=np.uint8)
         self._top = 0
         self.in_scope = 0
         self.not_predicted = 0
 
     @property
     def not_predicted_fraction(self) -> float:
-        """The share of the in-scope pixels emitted so far that hold 0; 0.0 without one."""
+        """The share of the in-scope label-map pixels emitted so far that hold 0; 0.0
+        without one."""
         return self.not_predicted / self.in_scope if self.in_scope else 0.0
 
     def place(self, x: int, y: int, values: np.ndarray) -> None:
-        """Pick one: write the part of the tile at level-0 ``(x, y)`` that it contributes."""
+        """Pick one: write the part of the tile at level-0 ``(x, y)`` that it contributes;
+        ``values`` is ``(planes, tile, tile)``."""
         (row_first, row_stop), (col_first, col_stop) = self._frame.contribution(x, y)
         if row_stop <= row_first or col_stop <= col_first:
             return
         column, row = self._frame.origin(x, y)
-        self.write(row_first, col_first, values[row_first - row : row_stop - row, col_first - column : col_stop - column])
+        self.write(
+            row_first, col_first, values[:, row_first - row : row_stop - row, col_first - column : col_stop - column]
+        )
 
     def write(self, row: int, column: int, values: np.ndarray) -> None:
-        """Write ``values`` from map ``(column, row)``: every row above ``row`` is final."""
+        """Write the ``(planes, rows, columns)`` ``values`` from map ``(column, row)``:
+        every row above ``row`` is final."""
         while self._top + self._tile_px <= row:
             self._emit()
-        rows, cols = values.shape
-        self._rows[row - self._top : row - self._top + rows, column : column + cols] = values
+        _, rows, cols = values.shape
+        self._rows[:, row - self._top : row - self._top + rows, column : column + cols] = values
 
     def finish(self) -> None:
         while self._top < self._frame.height:
@@ -382,38 +404,52 @@ class _Band:
 
     def _emit(self) -> None:
         height = min(self._tile_px, self._frame.height - self._top)
-        block = self._rows[:height]
+        block = self._rows[:, :height]
+        labels = block[0]
         if self._scope is None:
-            in_scope = block.size
+            in_scope = labels.size
         else:
             inside = self._scope.rows(self._top, height)
-            np.multiply(block, inside, out=block)
+            np.multiply(labels, inside, out=labels)
             in_scope = int(np.count_nonzero(inside))
+        if len(block) > 1:
+            # A pixel the label map does not predict is 0 in every probability map.
+            np.multiply(block[1:], labels != 0, out=block[1:])
         # Every pixel out of scope is 0 now, so the nonzero pixels are all in scope.
         self.in_scope += in_scope
-        self.not_predicted += in_scope - int(np.count_nonzero(block))
-        for start in range(0, self._frame.width, self._tile_px):
-            # A copy: the band is refilled before the writer takes the tile.
-            self._stream.put(block[:, start : start + self._tile_px].copy())
-        self._rows[: -self._tile_px] = self._rows[self._tile_px :]
-        self._rows[-self._tile_px :] = 0
+        self.not_predicted += in_scope - int(np.count_nonzero(labels))
+        for plane, stream in zip(block, self._streams):
+            for start in range(0, self._frame.width, self._tile_px):
+                # A copy: the band is refilled before the writer takes the tile.
+                stream.put(plane[:, start : start + self._tile_px].copy())
+        # Move the rows up one plane and one chunk at a time: the source and the target of
+        # each copy then do not overlap in memory, and NumPy copies no temporary.
+        keep = self._frame.tile_px
+        for plane in self._rows:
+            for start in range(0, keep, self._tile_px):
+                stop = min(start + self._tile_px, keep)
+                plane[start:stop] = plane[start + self._tile_px : stop + self._tile_px]
+        self._rows[:, keep:] = 0
         self._top += self._tile_px
 
 
 class _AveragingBand:
     """Average: the map rows tiles still add to, as Hann-weighted sums of softmax. Once no
-    later tile covers a row, its classes go to ``labels``.
+    later tile covers a row, its classes, and the probabilities of the ``written`` classes,
+    go to ``labels``.
 
     Tiles arrive in row order of the lattice, so a tile at map row ``row`` covers no row
     above it: those rows are final. The sums hold one tile's height of rows, one float32
     plane per class. A pixel's weight is the same for every class, so the argmax of its
-    weighted sum is that of its weighted mean, and no plane of weights is kept. A pixel no
-    tile covered has a zero sum, and is 0, not predicted.
+    weighted sum is that of its weighted mean, and no plane of weights is kept. Each tile's
+    softmax adds up to 1, so a pixel's weight is the sum of its sums over the classes. A
+    pixel no tile covered has a zero sum, and is 0, not predicted.
     """
 
-    def __init__(self, frame: SlideFrame, labels: _Band, num_classes: int) -> None:
+    def __init__(self, frame: SlideFrame, labels: _Band, num_classes: int, written: Sequence[int] = ()) -> None:
         self._frame = frame
         self._labels = labels
+        self._written = list(written)
         self._window = _hann2d(frame.tile_px, frame.tile_px)
         self._sums = np.zeros((num_classes, frame.tile_px, frame.width), dtype=np.float32)
         self._top = 0
@@ -445,7 +481,7 @@ class _AveragingBand:
         final = min(count, self._frame.tile_px)
         for start in range(0, final, _RELEASE_ROWS):
             stop = min(start + _RELEASE_ROWS, final)
-            self._labels.write(self._top + start, 0, _classes(self._sums[:, start:stop]))
+            self._labels.write(self._top + start, 0, _averaged(self._sums[:, start:stop], self._written))
         keep = self._frame.tile_px - final
         # Move the rows up one class plane and one chunk at a time: the source and the
         # target of each copy then do not overlap in memory, and NumPy copies no temporary.
@@ -455,6 +491,27 @@ class _AveragingBand:
                 plane[start:stop] = plane[start + final : stop + final]
         self._sums[:, keep:] = 0
         self._top += count
+
+
+def _averaged(sums: np.ndarray, written: Sequence[int]) -> np.ndarray:
+    """The ``(1 + K, rows, width)`` uint8 planes of ``(classes, rows, width)`` sums: the
+    class + 1 (:func:`_classes`), then each ``written`` class's weighted mean x 255,
+    rounded, its sum over the sum of all classes' sums; 0 where every sum is 0."""
+    labels = _classes(sums)
+    planes = np.empty((1 + len(written), *labels.shape), dtype=np.uint8)
+    planes[0] = labels
+    if not written:
+        return planes
+    weight = sums.sum(axis=0)
+    scale = np.zeros_like(weight)
+    np.divide(float(PROBABILITY_SCALE), weight, out=scale, where=weight > 0)
+    value = np.empty_like(weight)
+    for plane, k in enumerate(written, start=1):
+        np.multiply(sums[k], scale, out=value)
+        np.rint(value, out=value)
+        np.clip(value, 0, PROBABILITY_SCALE, out=value)
+        planes[plane] = value
+    return planes
 
 
 def _classes(sums: np.ndarray) -> np.ndarray:
@@ -687,6 +744,16 @@ def _device_of(model) -> torch.device:
 # --- the label maps ------------------------------------------------------------------------ #
 
 
+@dataclass(frozen=True)
+class ProbabilityMap:
+    """One class's probability map, written beside a label map: the class at the head's
+    0-based ``class_index``, the ``path`` of its TIFF and the ``metadata`` stored in it."""
+
+    class_index: int
+    path: str | Path
+    metadata: Mapping[str, Any]
+
+
 def predict_slide_label_maps(
     outputs: TileOutputs,
     *,
@@ -698,6 +765,7 @@ def predict_slide_label_maps(
     stitch: str = "pick_one",
     batch_size: int = 8,
     scope: MaskScope | None = None,
+    probabilities: Sequence[Sequence[ProbabilityMap]] | None = None,
 ) -> list[float]:
     """Write one slide's label maps as label TIFFs at ``paths``, tile by tile.
 
@@ -708,8 +776,10 @@ def predict_slide_label_maps(
     path, and the map holds the argmax of the bundles' mean softmax. ``stitch`` combines
     overlapping tiles (see the module docstring): ``pick_one`` or ``average``. With a
     ``scope``, every map is 0 where the scope is out. A slide without a kept tile gets an
-    all-zero map. Returns each map's not-predicted fraction: over all its pixels, or over
-    the in-scope pixels with a ``scope``.
+    all-zero map. ``probabilities`` gives, per path, the :class:`ProbabilityMap` of each
+    class to write beside that label map, on the same grid and in the same pass (see the
+    module docstring). Returns each label map's not-predicted fraction: over all its
+    pixels, or over the in-scope pixels with a ``scope``.
     """
     heads = list(outputs.heads)
     paths = [Path(path) for path in paths]
@@ -720,31 +790,47 @@ def predict_slide_label_maps(
         raise ValueError(f"stitch must be {' or '.join(map(repr, STITCHES))}, got {stitch!r}")
     # With no margin every pixel has one tile, and averaging writes the map picking does.
     average = stitch == "average" and frame.margin_px > 0
-    if len(paths) != expected or len(metadata) != expected:
-        raise ValueError(f"{expected} map(s) to write, got {len(paths)} path(s) and {len(metadata)} metadata")
+    probabilities = [list(maps) for maps in probabilities] if probabilities is not None else [[]] * expected
+    if len(paths) != expected or len(metadata) != expected or len(probabilities) != expected:
+        raise ValueError(
+            f"{expected} map(s) to write, got {len(paths)} path(s), {len(metadata)} metadata and "
+            f"{len(probabilities)} list(s) of probability maps"
+        )
     for head in heads:
         if int(head.num_classes) > MAX_CLASSES:
             raise ValueError(
                 f"a label map holds at most {MAX_CLASSES} classes (class k is stored as k + 1 "
                 f"in uint8), got a head with {head.num_classes}"
             )
-    streams = [
-        _LabelTiffStream(path, frame=frame, metadata=meta, tile_px=WRITE_TILE_PX)
-        for path, meta in zip(paths, metadata)
+    classes = [
+        _written_classes(maps, int(head.num_classes)) for maps, head in zip(probabilities, heads[:expected])
     ]
+    streams: list[_LabelTiffStream] = []
     try:
-        bands = [_Band(frame, stream, WRITE_TILE_PX, scope) for stream in streams]
+        bands = []
+        for path, meta, maps in zip(paths, metadata, probabilities):
+            group = [_LabelTiffStream(path, frame=frame, metadata=meta, tile_px=WRITE_TILE_PX)]
+            streams.append(group[0])
+            for written in maps:
+                group.append(
+                    _LabelTiffStream(written.path, frame=frame, metadata=written.metadata, tile_px=WRITE_TILE_PX)
+                )
+                streams.append(group[-1])
+            bands.append(_Band(frame, group, WRITE_TILE_PX, scope))
         if average:
-            classes = [heads[0].num_classes] if ensemble else [head.num_classes for head in heads]
-            bands = [_AveragingBand(frame, band, int(count)) for band, count in zip(bands, classes)]
+            counts = [heads[0].num_classes] if ensemble else [head.num_classes for head in heads]
+            bands = [
+                _AveragingBand(frame, band, int(count), written)
+                for band, count, written in zip(bands, counts, classes)
+            ]
         for batch_origins, values in _predicted_tiles(
-            outputs, tiles=tiles, ensemble=ensemble, average=average, batch_size=batch_size
+            outputs, tiles=tiles, ensemble=ensemble, average=average, batch_size=batch_size, classes=classes
         ):
             # Strict: draining ``values`` to its end also frees the batch's encoder grid.
             for band, maps in zip(bands, values, strict=True):
-                for (x, y), labels in zip(batch_origins, maps):
-                    band.place(x, y, labels)
-            del values, maps, labels  # not held while the next batch is decoded
+                for (x, y), planes in zip(batch_origins, maps):
+                    band.place(x, y, planes)
+            del values, maps, planes  # not held while the next batch is decoded
         for band in bands:
             band.finish()
         for stream in streams:
@@ -756,12 +842,31 @@ def predict_slide_label_maps(
     return [band.not_predicted_fraction for band in bands]
 
 
-def _predicted_tiles(outputs: TileOutputs, *, tiles: SlideTiles, ensemble: bool, average: bool, batch_size: int):
+def _written_classes(maps: Sequence[ProbabilityMap], num_classes: int) -> list[int]:
+    """The class index of each probability map of a label map, in order."""
+    indices = [int(written.class_index) for written in maps]
+    if len(set(indices)) != len(indices) or not all(0 <= k < num_classes for k in indices):
+        raise ValueError(
+            f"the probability maps of a label map need distinct class indices in [0, {num_classes}), got {indices}"
+        )
+    return indices
+
+
+def _predicted_tiles(
+    outputs: TileOutputs,
+    *,
+    tiles: SlideTiles,
+    ensemble: bool,
+    average: bool,
+    batch_size: int,
+    classes: Sequence[Sequence[int]],
+):
     """Yield ``(origins, values)`` per batch: ``values`` gives one array per map, the
-    ``(B, tile, tile)`` uint8 classes, class ``k`` as ``k + 1``, or with ``average`` the
-    ``(B, classes, tile, tile)`` float32 softmax. With ``average`` and without ``ensemble``,
-    each array is computed when it is asked for: consume ``values`` to its end before the
-    next batch."""
+    ``(B, 1 + K, tile, tile)`` uint8 planes, the class (class ``k`` as ``k + 1``) and then
+    the probability of each of the map's ``classes`` (``p x 255`` rounded), or with
+    ``average`` the ``(B, classes, tile, tile)`` float32 softmax. With ``average`` and
+    without ``ensemble``, each array is computed when it is asked for: consume ``values``
+    to its end before the next batch."""
     heads = list(outputs.heads)
     for batch_origins, results in outputs.batches(tiles, batch_size=batch_size):
         if average:
@@ -772,11 +877,31 @@ def _predicted_tiles(outputs: TileOutputs, *, tiles: SlideTiles, ensemble: bool,
                 # next bundle is decoded.
                 yield batch_origins, (torch.softmax(o.logits.float(), dim=1).cpu().numpy() for o in results)
             continue
-        if ensemble:
-            maps = [mean_softmax(results).argmax(dim=1).to(torch.uint8).cpu().numpy()]
-        else:
-            maps = [
-                head.postprocess(output.logits.float())["prediction"]
-                for head, output in zip(heads, results, strict=True)
-            ]
-        yield batch_origins, [np.asarray(m, dtype=np.uint8) + np.uint8(1) for m in maps]
+        yield batch_origins, _picked_planes(heads, results, classes, ensemble=ensemble)
+
+
+def _picked_planes(heads, results, classes: Sequence[Sequence[int]], *, ensemble: bool) -> list[np.ndarray]:
+    """One batch's pick-one planes (:func:`_planes`), one array per map, on the host. The
+    device tensors they come from die when this returns, so none is held while the next
+    batch is decoded."""
+    if ensemble:
+        mean = mean_softmax(results)
+        (written,) = classes
+        return [_planes(mean.argmax(dim=1).to(torch.uint8).cpu().numpy(), mean.float(), written)]
+    maps = []
+    for head, output, written in zip(heads, results, classes, strict=True):
+        logits = output.logits.float()
+        softmax = torch.softmax(logits, dim=1) if written else None
+        maps.append(_planes(head.postprocess(logits)["prediction"], softmax, written))
+    return maps
+
+
+def _planes(labels, softmax: torch.Tensor | None, written: Sequence[int]) -> np.ndarray:
+    """The ``(B, 1 + K, tile, tile)`` uint8 planes of pick one: the ``(B, tile, tile)``
+    class ``labels`` plus 1, then each ``written`` class's ``softmax`` x 255, rounded. Only
+    the written classes leave the device, as uint8."""
+    labels = np.asarray(labels, dtype=np.uint8)[:, None] + np.uint8(1)
+    if not written:
+        return labels
+    scaled = torch.round(softmax[:, list(written)] * PROBABILITY_SCALE).to(torch.uint8).cpu().numpy()
+    return np.concatenate([labels, scaled], axis=1)
